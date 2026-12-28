@@ -1,0 +1,450 @@
+/// HCL2 JSON syntax (`.tf.json` / `.hcl.json`) parser and JSON/Value conversion helpers built on
+/// `std.json`.
+namespace hcl
+
+/// Schema declaring which JSON object properties map to HCL2 blocks and how many labels each
+/// block type expects (e.g. `resource` expects 2 labels, `variable` expects 1, `locals` expects 0).
+pub struct JsonSchema {
+    priv block_labels: Map<str, u64>
+}
+
+/// Create an empty `JsonSchema` where all JSON properties are treated as attributes.
+pub fn JsonSchema.empty() -> JsonSchema {
+    JsonSchema { block_labels: Map.new<str, u64>() }
+}
+
+/// Create a `JsonSchema` pre-populated with standard Terraform / Nomad / Vault HCL2 block types.
+pub fn JsonSchema.standard() -> JsonSchema {
+    let s = JsonSchema.empty()
+    // 2-label blocks
+    s.register_block("resource", 2u64)
+    s.register_block("data", 2u64)
+    // 1-label blocks
+    s.register_block("variable", 1u64)
+    s.register_block("output", 1u64)
+    s.register_block("module", 1u64)
+    s.register_block("provider", 1u64)
+    s.register_block("backend", 1u64)
+    s.register_block("provisioner", 1u64)
+    s.register_block("dynamic", 1u64)
+    s.register_block("check", 1u64)
+    s.register_block("job", 1u64)
+    s.register_block("group", 1u64)
+    s.register_block("task", 1u64)
+    s.register_block("policy", 1u64)
+    s.register_block("path", 1u64)
+    // 0-label blocks
+    s.register_block("locals", 0u64)
+    s.register_block("terraform", 0u64)
+    s.register_block("required_providers", 0u64)
+    s.register_block("lifecycle", 0u64)
+    s.register_block("connection", 0u64)
+    s.register_block("content", 0u64)
+    s.register_block("ingress", 0u64)
+    s.register_block("egress", 0u64)
+    s.register_block("import", 0u64)
+    s.register_block("moved", 0u64)
+    s.register_block("removed", 0u64)
+    s.register_block("service", 0u64)
+    s
+}
+
+/// Register a block type and its expected label count in `schema`.
+pub fn JsonSchema.register_block(mut schema: JsonSchema, block_type: str, label_count: u64) {
+    schema.block_labels.insert(block_type.clone(), label_count)
+}
+
+/// Fluent builder variant of `register_block`.
+pub fn JsonSchema.with_block(move schema: JsonSchema, block_type: str, label_count: u64) -> JsonSchema {
+    schema.block_labels.insert(block_type.clone(), label_count)
+    schema
+}
+
+/// Look up the configured label count for `block_type`, if declared in `schema`.
+pub fn JsonSchema.label_count(schema: JsonSchema, block_type: str) -> Option<u64> {
+    schema.block_labels.get_cloned_str(block_type)
+}
+
+/// Return `true` if `s` is a valid simple ASCII HCL2 identifier (suitable for bare object keys).
+priv fn is_simple_hcl_ident(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    let b0 = s.byte(0u64)
+    if !((b0 >= 'a' && b0 <= 'z') || (b0 >= 'A' && b0 <= 'Z') || b0 == '_') {
+        return false
+    }
+    for i in 1u64..s.len() {
+        let b = s.byte(i)
+        if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-') {
+            return false
+        }
+    }
+    true
+}
+
+/// Convert a `std.json.Bad` error into an HCL `ParseError` with line/column coordinates.
+priv fn json_bad_to_parse_error(b: std.json.Bad, src: str) -> ParseError {
+    let loc = b.location(src)
+    let pos = Pos.new(loc.offset, loc.line, loc.column)
+    ParseError.new(.InvalidJson, b.format(), Span.point(pos))
+}
+
+/// Convert a `std.json.Value` into an HCL2 `Value`.
+pub fn json_to_value(jv: std.json.Value) -> Value fails { EvalError } {
+    json_to_value_depth(jv, 0u64, 128u64)?
+}
+
+/// Depth-bounded recursive helper for `json_to_value`.
+priv fn json_to_value_depth(jv: std.json.Value, depth: u64, max_depth: u64) -> Value fails { EvalError } {
+    if depth >= max_depth {
+        fail EvalError.depth_exceeded("JSON nesting depth exceeded")
+    }
+    match jv {
+        .Null => .Null,
+        .Bool { value } => .Bool(value),
+        .Number { .. } => {
+            let .Some(n) = jv.as_f64() else {
+                fail EvalError.invalid_argument("JSON number out of finite f64 range")
+            }
+            if !std.f64.is_finite(n) {
+                fail EvalError.invalid_argument("JSON number is not finite")
+            }
+            .Number(n)
+        },
+        .Str { value } => .String(value.clone()),
+        .List { items } => {
+            let out: Vec<Value> = []
+            for i in 0u64..items.len() {
+                out.push(json_to_value_depth(items.get(i), depth + 1u64, max_depth)?)
+            }
+            .Tuple(move out)
+        },
+        .Object { keys, values } => {
+            let m: Map<str, Value> = Map.new<str, Value>()
+            for i in 0u64..keys.len() {
+                let k = keys.get(i).clone()
+                let v = json_to_value_depth(values.get(i), depth + 1u64, max_depth)?
+                m.insert(move k, move v)
+            }
+            .Object(move m)
+        },
+    }
+}
+
+/// Recursively write an HCL2 `Value` into a `std.json.Writer`.
+priv fn write_value_json(v: Value, mut w: std.json.Writer, depth: u64, max_depth: u64) fails { EvalError } {
+    if depth >= max_depth {
+        fail EvalError.depth_exceeded("JSON encoding nesting depth exceeded")
+    }
+    match v {
+        .Null => w.null(),
+        .Bool(b) => w.bool(b),
+        .Number(n) => {
+            if !std.f64.is_finite(n) {
+                fail EvalError.invalid_argument("cannot JSON-encode non-finite number")
+            }
+            if n == 0.0 {
+                w.i64(0i64)
+            } else if std.f64.trunc(n) == n && n >= -9007199254740992.0 && n <= 9007199254740992.0 {
+                w.i64(n.to_i64())
+            } else {
+                w.f64(n)
+            }
+        },
+        .String(s) => w.str(s),
+        .Tuple(elems) => {
+            w.begin_array()
+            for i in 0u64..elems.len() {
+                write_value_json(elems[i], mut w, depth + 1u64, max_depth)?
+            }
+            w.end_array()
+        },
+        .Object(m) => {
+            w.begin_object()
+            let keys = m.keys_view()
+            let vals = m.values_view()
+            for i in 0u64..keys.len() {
+                w.key(keys[i])
+                write_value_json(vals[i], mut w, depth + 1u64, max_depth)?
+            }
+            w.end_object()
+        },
+    }
+}
+
+/// Encode an HCL2 `Value` as compact RFC 8259 JSON text.
+pub fn encode_json_value(v: Value) -> str fails { EvalError } {
+    let w = std.json.Writer.new()
+    write_value_json(v, mut w, 0u64, 128u64)?
+    w.finish()
+}
+
+/// Convert a `std.json.Value` into an HCL2 `Expr`, parsing string values as HCL2 templates.
+priv fn json_value_to_expr(jv: std.json.Value, opts: ParseOptions, depth: u64) -> Expr fails { ParseError } {
+    if depth >= opts.max_depth {
+        fail ParseError.new(.DepthExceeded, "maximum JSON expression nesting depth exceeded", Span.zero())
+    }
+    match jv {
+        .Null => .Null { span: Span.zero() },
+        .Bool { value } => .Bool { value, span: Span.zero() },
+        .Number { .. } => {
+            let .Some(n) = jv.as_f64() else {
+                fail ParseError.new(.InvalidNumber, "JSON number out of finite range", Span.zero())
+            }
+            if !std.f64.is_finite(n) {
+                fail ParseError.new(.InvalidNumber, "JSON number is not finite", Span.zero())
+            }
+            .Number { value: n, raw: format_number(n), span: Span.zero() }
+        },
+        .Str { value } => parse_template_with_options(value, opts)?,
+        .List { items } => {
+            let elems: Vec<Expr> = []
+            for i in 0u64..items.len() {
+                elems.push(json_value_to_expr(items.get(i), opts, depth + 1u64)?)
+            }
+            .TupleCons { elems: move elems, span: Span.zero() }
+        },
+        .Object { keys, values } => {
+            let items: Vec<ObjectItem> = []
+            for i in 0u64..keys.len() {
+                let raw_k = keys.get(i)
+                if raw_k == "//" {
+                    continue
+                }
+                let kexpr = parse_template_with_options(raw_k, opts)?
+                let key: ObjectKey = match kexpr {
+                    .String { value, span } => {
+                        if is_simple_hcl_ident(value) {
+                            .Ident { name: value, span }
+                        } else {
+                            .Expr { expr: .String { value, span }, parens: false, span }
+                        }
+                    },
+                    other => {
+                        let sp = other.span()
+                        .Expr { expr: other, parens: false, span: sp }
+                    },
+                }
+                let val_expr = json_value_to_expr(values.get(i), opts, depth + 1u64)?
+                items.push(ObjectItem {
+                    key: move key,
+                    value: move val_expr,
+                    span: Span.zero(),
+                })
+            }
+            .ObjectCons { items: move items, span: Span.zero() }
+        },
+    }
+}
+
+/// Check whether `jv` has the structural shape of a block with `remaining_labels` labels.
+priv fn json_matches_block_shape(jv: std.json.Value, remaining_labels: u64) -> bool {
+    if remaining_labels == 0u64 {
+        match jv {
+            .Object { .. } => true,
+            .List { items } => {
+                for i in 0u64..items.len() {
+                    if !(items.get(i) is .Object { .. }) {
+                        return false
+                    }
+                }
+                true
+            },
+            _ => false,
+        }
+    } else {
+        match jv {
+            .Object { keys, values } => {
+                for i in 0u64..keys.len() {
+                    if keys.get(i) == "//" {
+                        continue
+                    }
+                    if !json_matches_block_shape(values.get(i), remaining_labels - 1u64) {
+                        return false
+                    }
+                }
+                true
+            },
+            .List { items } => {
+                for i in 0u64..items.len() {
+                    if !json_matches_block_shape(items.get(i), remaining_labels) {
+                        return false
+                    }
+                }
+                true
+            },
+            _ => false,
+        }
+    }
+}
+
+/// Unwrap a JSON value matching a declared block shape into zero or more `Block` nodes.
+priv fn json_unwrap_blocks(
+    block_type: str,
+    jv: std.json.Value,
+    remaining_labels: u64,
+    acc_labels: Vec<BlockLabel>,
+    schema: JsonSchema,
+    opts: ParseOptions,
+    depth: u64,
+    mut out: Vec<Block>,
+) fails { ParseError } {
+    if depth >= opts.max_depth {
+        fail ParseError.new(.DepthExceeded, "maximum JSON block nesting depth exceeded", Span.zero())
+    }
+    if remaining_labels == 0u64 {
+        match jv {
+            .Object { .. } => {
+                let body = json_object_to_body(jv, schema, opts, depth + 1u64)?
+                out.push(Block {
+                    block_type: block_type.clone(),
+                    labels: acc_labels.clone(),
+                    body: move body,
+                    leading_comments: [],
+                    span: Span.zero(),
+                })
+            },
+            .List { items } => {
+                for i in 0u64..items.len() {
+                    let body = json_object_to_body(items.get(i), schema, opts, depth + 1u64)?
+                    out.push(Block {
+                        block_type: block_type.clone(),
+                        labels: acc_labels.clone(),
+                        body: move body,
+                        leading_comments: [],
+                        span: Span.zero(),
+                    })
+                }
+            },
+            _ => fail ParseError.new(.InvalidJson, "expected JSON object or array of objects for block '${block_type}'", Span.zero()),
+        }
+        return
+    }
+    match jv {
+        .Object { keys, values } => {
+            for i in 0u64..keys.len() {
+                let lbl = keys.get(i)
+                if lbl == "//" {
+                    continue
+                }
+                let next_labels = acc_labels.clone()
+                next_labels.push(BlockLabel {
+                    value: lbl.clone(),
+                    kind: .Quoted,
+                    span: Span.zero(),
+                })
+                json_unwrap_blocks(
+                    block_type,
+                    values.get(i),
+                    remaining_labels - 1u64,
+                    next_labels,
+                    schema,
+                    opts,
+                    depth + 1u64,
+                    mut out,
+                )?
+            }
+        },
+        .List { items } => {
+            for i in 0u64..items.len() {
+                json_unwrap_blocks(
+                    block_type,
+                    items.get(i),
+                    remaining_labels,
+                    acc_labels,
+                    schema,
+                    opts,
+                    depth + 1u64,
+                    mut out,
+                )?
+            }
+        },
+        _ => fail ParseError.new(.InvalidJson, "expected JSON object or array for labeled block '${block_type}'", Span.zero()),
+    }
+}
+
+/// Convert a JSON object `std.json.Value` into an HCL2 `Body` according to `schema`.
+priv fn json_object_to_body(jv: std.json.Value, schema: JsonSchema, opts: ParseOptions, depth: u64) -> Body fails { ParseError } {
+    if depth >= opts.max_depth {
+        fail ParseError.new(.DepthExceeded, "maximum JSON body nesting depth exceeded", Span.zero())
+    }
+    let .Object { keys, values } = jv else {
+        fail ParseError.new(.InvalidJson, "HCL2 JSON body must be a JSON object", Span.zero())
+    }
+    let items: Vec<BodyItem> = []
+    let comments: Vec<Comment> = []
+    let seen_attrs: Set<str> = Set.new<str>()
+
+    for i in 0u64..keys.len() {
+        let key = keys.get(i)
+        let val = values.get(i)
+        if key == "//" {
+            if val.as_str() is .Some(comment_text) {
+                comments.push(Comment {
+                    kind: .Slash,
+                    text: "// ${comment_text}",
+                    span: Span.zero(),
+                })
+            }
+            continue
+        }
+        if schema.label_count(key) is .Some(label_cnt) {
+            if json_matches_block_shape(val, label_cnt) {
+                let blks: Vec<Block> = []
+                json_unwrap_blocks(key, val, label_cnt, [], schema, opts, depth, mut blks)?
+                for b in move blks {
+                    items.push(.Block(move b))
+                }
+                continue
+            }
+        }
+        if seen_attrs.contains(key) {
+            fail ParseError.new(.DuplicateAttribute, "duplicate attribute '${key}' in HCL2 JSON body", Span.zero())
+        }
+        let _ = seen_attrs.insert(key.clone())
+        let expr = json_value_to_expr(val, opts, depth + 1u64)?
+        items.push(.Attribute(Attribute {
+            name: key.clone(),
+            expr: move expr,
+            leading_comments: [],
+            span: Span.zero(),
+        }))
+    }
+
+    Body {
+        items: move items,
+        comments: move comments,
+        trailing_comments: [],
+        span: Span.zero(),
+    }
+}
+
+/// Parse an HCL2 JSON document (`.tf.json` / `.hcl.json`) into a `Body` using `JsonSchema.standard()`.
+pub fn parse_json(src: str) -> Body fails { ParseError } {
+    parse_json_with_schema(src, JsonSchema.standard(), ParseOptions.standard())?
+}
+
+/// Parse an HCL2 JSON document into a `Body` with an explicit `JsonSchema` and `ParseOptions`.
+pub fn parse_json_with_schema(src: str, schema: JsonSchema, opts: ParseOptions) -> Body fails { ParseError } {
+    let jv: std.json.Value = try {
+        std.json.Value.parse(src)?
+    } catch {
+        b => fail json_bad_to_parse_error(b, src),
+    }
+    json_object_to_body(jv, schema, opts, 0u64)?
+}
+
+/// Parse a JSON document directly into a typed HCL2 `Value`.
+pub fn parse_json_value(src: str) -> Value fails { ParseError } {
+    let jv: std.json.Value = try {
+        std.json.Value.parse(src)?
+    } catch {
+        b => fail json_bad_to_parse_error(b, src),
+    }
+    try {
+        json_to_value(jv)?
+    } catch {
+        e => fail ParseError.new(.InvalidJson, e.message, Span.zero()),
+    }
+}

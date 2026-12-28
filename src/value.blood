@@ -1,0 +1,537 @@
+/// Core source-span, diagnostic error, and typed runtime value definitions for `hcl`.
+namespace hcl
+
+/// A source position with 0-based byte offset and 1-based line and column coordinates.
+@derive(Copy, Eq, Ord, Hash)
+pub struct Pos {
+    pub offset: u64
+    pub line: u64
+    pub col: u64
+}
+
+impl std.Show for Pos {
+    fn show(p: Self, mut s: str) {
+        std.text.push_u64(mut s, p.line)
+        s.push(":")
+        std.text.push_u64(mut s, p.col)
+    }
+}
+
+/// Construct a `Pos` from byte offset, 1-based line, and 1-based column.
+pub fn Pos.new(offset: u64, line: u64, col: u64) -> Pos {
+    Pos { offset, line, col }
+}
+
+/// The initial source position (`offset: 0, line: 1, col: 1`).
+pub fn Pos.zero() -> Pos {
+    Pos { offset: 0, line: 1, col: 1 }
+}
+
+/// Source range `[start, end)` with byte offsets and 1-based line/column coordinates.
+@derive(Copy, Eq)
+pub struct Span {
+    pub start: Pos
+    pub end: Pos
+}
+
+impl std.Show for Span {
+    fn show(sp: Self, mut s: str) {
+        std.Show.show(sp.start, mut s)
+        s.push("..")
+        std.Show.show(sp.end, mut s)
+    }
+}
+
+/// Construct a `Span` from `start` and `end` positions.
+pub fn Span.new(start: Pos, end: Pos) -> Span {
+    Span { start, end }
+}
+
+/// Construct a zero-width `Span` at `pos`.
+pub fn Span.point(pos: Pos) -> Span {
+    Span { start: pos, end: pos }
+}
+
+/// Construct a zero `Span` at the start of input.
+pub fn Span.zero() -> Span {
+    let p = Pos.zero()
+    Span { start: p, end: p }
+}
+
+/// Combine two spans into the range from `a.start` to `b.end`.
+pub fn Span.merge(a: Span, b: Span) -> Span {
+    Span { start: a.start, end: b.end }
+}
+
+/// Category of a lexical, syntactic, or JSON-syntax parse error.
+@derive(Copy, Eq, Show)
+pub enum ParseErrorKind {
+    UnexpectedToken
+    UnexpectedChar
+    UnexpectedEof
+    UnterminatedString
+    UnterminatedHeredoc
+    UnterminatedComment
+    InvalidEscape
+    InvalidNumber
+    InvalidTemplate
+    DuplicateAttribute
+    DepthExceeded
+    InvalidJson
+    InvalidSyntax
+}
+
+/// Diagnostic error returned when lexing or parsing HCL2 or HCL2 JSON fails.
+@derive(Eq)
+pub struct ParseError {
+    pub kind: ParseErrorKind
+    pub message: str
+    pub span: Span
+}
+
+impl std.Show for ParseError {
+    fn show(e: Self, mut s: str) {
+        s.push("parse error at ")
+        std.Show.show(e.span.start, mut s)
+        s.push(": ")
+        s.push(e.message)
+    }
+}
+
+/// Construct a `ParseError` with the given kind, diagnostic message, and source span.
+pub fn ParseError.new(kind: ParseErrorKind, message: str, span: Span) -> ParseError {
+    ParseError { kind, message: message.clone(), span }
+}
+
+/// Category of a runtime evaluation error.
+@derive(Copy, Eq, Show)
+pub enum EvalErrorKind {
+    UnknownVariable
+    UnknownFunction
+    TypeMismatch
+    DivisionByZero
+    ModuloByZero
+    Overflow
+    IndexOutOfBounds
+    InvalidIndex
+    NoSuchKey
+    NoSuchField
+    DuplicateKey
+    WrongArity
+    InvalidArgument
+    BudgetExceeded
+    DepthExceeded
+    Custom
+}
+
+/// Diagnostic error returned when evaluating an HCL2 expression, template, or body fails.
+@derive(Eq)
+pub struct EvalError {
+    pub kind: EvalErrorKind
+    pub message: str
+    pub span: Option<Span>
+}
+
+impl std.Show for EvalError {
+    fn show(e: Self, mut s: str) {
+        s.push("eval error")
+        if e.span is .Some(sp) {
+            s.push(" at ")
+            std.Show.show(sp.start, mut s)
+        }
+        s.push(": ")
+        s.push(e.message)
+    }
+}
+
+/// Construct an `EvalError` without a span.
+pub fn EvalError.new(kind: EvalErrorKind, message: str) -> EvalError {
+    EvalError { kind, message: message.clone(), span: .None }
+}
+
+/// Construct an `EvalError` carrying a source span.
+pub fn EvalError.at(kind: EvalErrorKind, message: str, span: Span) -> EvalError {
+    EvalError { kind, message: message.clone(), span: .Some(span) }
+}
+
+/// Attach a span to `err` if it does not already carry one.
+pub fn EvalError.with_span(move err: EvalError, span: Span) -> EvalError {
+    if err.span is .None {
+        EvalError { kind: err.kind, message: err.message, span: .Some(span) }
+    } else {
+        err
+    }
+}
+
+/// Construct an `UnknownVariable` error.
+pub fn EvalError.unknown_variable(message: str) -> EvalError {
+    EvalError.new(.UnknownVariable, message)
+}
+
+/// Construct an `UnknownFunction` error.
+pub fn EvalError.unknown_function(message: str) -> EvalError {
+    EvalError.new(.UnknownFunction, message)
+}
+
+/// Construct a `TypeMismatch` error.
+pub fn EvalError.type_mismatch(message: str) -> EvalError {
+    EvalError.new(.TypeMismatch, message)
+}
+
+/// Construct a `DivisionByZero` error.
+pub fn EvalError.division_by_zero(message: str) -> EvalError {
+    EvalError.new(.DivisionByZero, message)
+}
+
+/// Construct a `ModuloByZero` error.
+pub fn EvalError.modulo_by_zero(message: str) -> EvalError {
+    EvalError.new(.ModuloByZero, message)
+}
+
+/// Construct an `Overflow` error.
+pub fn EvalError.overflow(message: str) -> EvalError {
+    EvalError.new(.Overflow, message)
+}
+
+/// Construct an `IndexOutOfBounds` error.
+pub fn EvalError.index_out_of_bounds(message: str) -> EvalError {
+    EvalError.new(.IndexOutOfBounds, message)
+}
+
+/// Construct an `InvalidIndex` error.
+pub fn EvalError.invalid_index(message: str) -> EvalError {
+    EvalError.new(.InvalidIndex, message)
+}
+
+/// Construct a `NoSuchKey` error.
+pub fn EvalError.no_such_key(message: str) -> EvalError {
+    EvalError.new(.NoSuchKey, message)
+}
+
+/// Construct a `NoSuchField` error.
+pub fn EvalError.no_such_field(message: str) -> EvalError {
+    EvalError.new(.NoSuchField, message)
+}
+
+/// Construct a `DuplicateKey` error.
+pub fn EvalError.duplicate_key(message: str) -> EvalError {
+    EvalError.new(.DuplicateKey, message)
+}
+
+/// Construct a `WrongArity` error.
+pub fn EvalError.wrong_arity(message: str) -> EvalError {
+    EvalError.new(.WrongArity, message)
+}
+
+/// Construct an `InvalidArgument` error.
+pub fn EvalError.invalid_argument(message: str) -> EvalError {
+    EvalError.new(.InvalidArgument, message)
+}
+
+/// Construct a `BudgetExceeded` error.
+pub fn EvalError.budget_exceeded(message: str) -> EvalError {
+    EvalError.new(.BudgetExceeded, message)
+}
+
+/// Construct a `DepthExceeded` error.
+pub fn EvalError.depth_exceeded(message: str) -> EvalError {
+    EvalError.new(.DepthExceeded, message)
+}
+
+/// Construct a `Custom` error from a user-registered function.
+pub fn EvalError.custom(message: str) -> EvalError {
+    EvalError.new(.Custom, message)
+}
+
+/// Unified error returned by end-to-end `hcl` APIs.
+@derive(Eq)
+pub enum Error {
+    Parse(ParseError)
+    Eval(EvalError)
+    BudgetExceeded
+}
+
+impl std.Show for Error {
+    fn show(e: Self, mut s: str) {
+        match e {
+            .Parse(pe) => std.Show.show(pe, mut s),
+            .Eval(ee) => std.Show.show(ee, mut s),
+            .BudgetExceeded => s.push("eval error: step budget exceeded"),
+        }
+    }
+}
+
+/// Exact integer boundary for IEEE-754 binary64 (`2^53`).
+priv const MAX_EXACT_F64_INT: f64 = 9007199254740992.0
+
+/// Minimum exact integer boundary for IEEE-754 binary64 (`-2^53`).
+priv const MIN_EXACT_F64_INT: f64 = -9007199254740992.0
+
+/// Format an HCL2 numeric value canonically (whole integers without `.0`, otherwise compact decimal).
+pub fn format_number(n: f64) -> str {
+    let out: str = ""
+    push_hcl_number(mut out, n)
+    out
+}
+
+/// Append a canonical HCL2 numeric representation of `n` to `s`.
+pub fn push_hcl_number(mut s: str, n: f64) {
+    if !std.f64.is_finite(n) {
+        std.text.push_f64_shortest_compact(mut s, n)
+        return
+    }
+    if n == 0.0 {
+        s.push("0")
+        return
+    }
+    if std.f64.trunc(n) == n && n >= MIN_EXACT_F64_INT && n <= MAX_EXACT_F64_INT {
+        std.text.push_i64(mut s, n.to_i64())
+        return
+    }
+    std.text.push_f64_shortest_compact(mut s, n)
+}
+
+/// A dynamically typed HCL2 runtime value.
+pub enum Value {
+    Null
+    Bool(bool)
+    Number(f64)
+    String(str)
+    Tuple(Vec<Value>)
+    Object(Map<str, Value>)
+}
+
+/// Compare two `Value` maps for order-independent HCL2 object equality.
+priv fn maps_equal(a: Map<str, Value>, b: Map<str, Value>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let keys = a.keys_view()
+    let vals = a.values_view()
+    for i in 0u64..keys.len() {
+        let .Some(bv) = b.get_view_str(keys[i]) else { return false }
+        if vals[i] != bv {
+            return false
+        }
+    }
+    true
+}
+
+impl std.Eq for Value {
+    fn eq(a: Self, b: Self) -> bool {
+        match (a, b) {
+            (.Null, .Null) => true,
+            (.Bool(x), .Bool(y)) => x == y,
+            (.Number(x), .Number(y)) => x == y,
+            (.String(x), .String(y)) => x == y,
+            (.Tuple(xs), .Tuple(ys)) => {
+                if xs.len() != ys.len() {
+                    return false
+                }
+                for i in 0u64..xs.len() {
+                    if xs[i] != ys[i] {
+                        return false
+                    }
+                }
+                true
+            },
+            (.Object(xm), .Object(ym)) => maps_equal(xm, ym),
+            _ => false,
+        }
+    }
+}
+
+/// Append a JSON-escaped quoted string to `s`.
+priv fn push_quoted_display(mut s: str, text: str) {
+    s.push("\"")
+    for i in 0u64..text.len() {
+        let b = text.byte(i)
+        if b == '"' {
+            s.push("\\\"")
+        } else if b == '\\' {
+            s.push("\\\\")
+        } else if b == '\n' {
+            s.push("\\n")
+        } else if b == '\r' {
+            s.push("\\r")
+        } else if b == '\t' {
+            s.push("\\t")
+        } else {
+            // Preserve valid UTF-8 sequences verbatim; only ASCII control bytes are checked below.
+            if b < 0x20u8 {
+                s.push("\\u00")
+                let hi: u64 = (b >> 4u8).to_u64()
+                let lo: u64 = (b & 0x0Fu8).to_u64()
+                std.text.push_byte(mut s, std.enc.hex_digit_lower(hi) & 127u8)
+                std.text.push_byte(mut s, std.enc.hex_digit_lower(lo) & 127u8)
+            } else if b < 128u8 {
+                std.text.push_byte(mut s, b)
+            } else {
+                // Multi-byte UTF-8: decode only at leading byte.
+                if text.is_char_boundary(i) {
+                    let dec = std.text.decode_char(text, i)
+                    let sub: view str = text[i..i + dec.len]
+                    s.push(sub)
+                }
+            }
+        }
+    }
+    s.push("\"")
+}
+
+impl std.Show for Value {
+    fn show(v: Self, mut s: str) {
+        match v {
+            .Null => s.push("null"),
+            .Bool(b) => s.push(if b { "true" } else { "false" }),
+            .Number(n) => push_hcl_number(mut s, n),
+            .String(text) => push_quoted_display(mut s, text),
+            .Tuple(elems) => {
+                s.push("[")
+                for i in 0u64..elems.len() {
+                    if i > 0u64 {
+                        s.push(", ")
+                    }
+                    std.Show.show(elems[i], mut s)
+                }
+                s.push("]")
+            },
+            .Object(m) => {
+                s.push("{")
+                let keys = m.keys_view()
+                let vals = m.values_view()
+                for i in 0u64..keys.len() {
+                    if i > 0u64 {
+                        s.push(", ")
+                    }
+                    push_quoted_display(mut s, keys[i])
+                    s.push(" = ")
+                    std.Show.show(vals[i], mut s)
+                }
+                s.push("}")
+            },
+        }
+    }
+}
+
+/// Construct a numeric `Value` from a signed 64-bit integer.
+pub fn Value.int(n: i64) -> Value {
+    .Number(n.to_f64())
+}
+
+/// Construct a numeric `Value` from an unsigned 64-bit integer.
+pub fn Value.uint(n: u64) -> Value {
+    .Number(n.to_f64())
+}
+
+/// Construct an empty `Value.Object`.
+pub fn Value.empty_object() -> Value {
+    .Object(Map.new<str, Value>())
+}
+
+/// Return `true` when `v` is `Value.Null`.
+pub fn Value.is_null(v: Value) -> bool {
+    v is .Null
+}
+
+/// Return the HCL2 type name of `v` (`"null"`, `"bool"`, `"number"`, `"string"`, `"tuple"`, or `"object"`).
+pub fn Value.type_name(v: Value) -> str {
+    match v {
+        .Null => "null",
+        .Bool(_) => "bool",
+        .Number(_) => "number",
+        .String(_) => "string",
+        .Tuple(_) => "tuple",
+        .Object(_) => "object",
+    }
+}
+
+/// Extract a `bool` from `Value.Bool`.
+pub fn Value.as_bool(v: Value) -> Option<bool> {
+    if v is .Bool(b) { .Some(b) } else { .None }
+}
+
+/// Extract an `f64` from `Value.Number`.
+pub fn Value.as_f64(v: Value) -> Option<f64> {
+    if v is .Number(n) { .Some(n) } else { .None }
+}
+
+/// Extract an exact `i64` when `v` is a finite whole `Value.Number`.
+pub fn Value.as_i64(v: Value) -> Option<i64> {
+    if v is .Number(n) {
+        if std.f64.is_finite(n) && std.f64.trunc(n) == n && n >= MIN_EXACT_F64_INT && n <= MAX_EXACT_F64_INT {
+            .Some(n.to_i64())
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+}
+
+/// Extract an owned `str` from `Value.String`.
+pub fn Value.as_str(v: Value) -> Option<str> {
+    if v is .String(s) { .Some(s.clone()) } else { .None }
+}
+
+/// Borrow the inner string of `Value.String`.
+pub fn Value.as_str_view(v: Value) -> Option<view str> {
+    if v is .String(s) { .Some(s) } else { .None }
+}
+
+/// Extract a cloned `Vec<Value>` from `Value.Tuple`.
+pub fn Value.as_tuple(v: Value) -> Option<Vec<Value>> {
+    if v is .Tuple(xs) { .Some(xs.clone()) } else { .None }
+}
+
+/// Extract a cloned `Map<str, Value>` from `Value.Object`.
+pub fn Value.as_object(v: Value) -> Option<Map<str, Value>> {
+    if v is .Object(m) { .Some(m.clone()) } else { .None }
+}
+
+/// Borrow field `key` from a `Value.Object`.
+pub fn Value.get_view(v: Value, key: str) -> Option<view Value> {
+    if v is .Object(m) {
+        m.get_view_str(key)
+    } else {
+        .None
+    }
+}
+
+/// Clone field `key` from a `Value.Object`.
+pub fn Value.get(v: Value, key: str) -> Option<Value> {
+    if v is .Object(m) {
+        m.get_cloned_str(key)
+    } else {
+        .None
+    }
+}
+
+/// Borrow element `index` from a `Value.Tuple`.
+pub fn Value.at_view(v: Value, index: u64) -> Option<view Value> {
+    if v is .Tuple(xs) {
+        xs.get_view(index)
+    } else {
+        .None
+    }
+}
+
+/// Clone element `index` from a `Value.Tuple`.
+pub fn Value.at(v: Value, index: u64) -> Option<Value> {
+    if v is .Tuple(xs) {
+        xs.get_cloned(index)
+    } else {
+        .None
+    }
+}
+
+/// Convert a primitive HCL2 `Value` (`String`, `Number`, or `Bool`) to a string for template
+/// interpolation or string-coercing functions.
+pub fn Value.coerce_string(v: Value) -> str fails { EvalError } {
+    match v {
+        .String(s) => s.clone(),
+        .Number(n) => format_number(n),
+        .Bool(b) => if b { "true" } else { "false" },
+        _ => fail EvalError.type_mismatch("cannot convert ${v.type_name()} to string"),
+    }
+}

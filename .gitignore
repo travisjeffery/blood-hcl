@@ -1,0 +1,10 @@
+.blood/
+.blood-db/
+/target/
+*.o
+*.a
+*.so
+*.dylib
+*.dSYM/
+*.exe
+.DS_Store

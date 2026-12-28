@@ -1,0 +1,87 @@
+/// Unit and HCL2 JSON spec tests (`src/json_syntax.blood`).
+namespace hcl
+
+test "json_syntax: standard schema unwraps 0, 1, and 2-label blocks and repeated arrays" {
+    let doc = r#"{
+  "//": "Top-level HCL2 JSON comment",
+  "locals": {
+    "env": "prod"
+  },
+  "variable": {
+    "region": {
+      "default": "us-east-1"
+    }
+  },
+  "provider": [
+    { "aws": { "region": "us-east-1" } },
+    { "aws": { "alias": "west", "region": "us-west-2" } }
+  ],
+  "resource": {
+    "//": "comment inside labeled block map",
+    "aws_security_group": {
+      "web": {
+        "ingress": [
+          { "from_port": 80, "to_port": 80 },
+          { "from_port": 443, "to_port": 443 }
+        ]
+      }
+    }
+  }
+}"#
+
+    let body = parse_json(doc) catch { _ => { assert false; Body.empty() } }
+    assert body.comments.len() == 1u64
+    assert body.find_blocks("locals").len() == 1u64
+    assert body.find_blocks("variable").len() == 1u64
+    let providers = body.find_blocks("provider")
+    assert providers.len() == 2u64
+    assert providers[0u64].label_values() == ["aws"]
+    assert providers[1u64].label_values() == ["aws"]
+
+    let resources = body.find_blocks("resource")
+    assert resources.len() == 1u64
+    assert resources[0u64].label_values() == ["aws_security_group", "web"]
+    assert resources[0u64].body.find_blocks("ingress").len() == 2u64
+}
+
+test "json_syntax: custom schema and attribute fallback when shape does not match" {
+    let schema = JsonSchema.empty().with_block("service", 1u64)
+    let doc = r#"{
+  "service": {
+    "api": { "port": 8080 }
+  },
+  "resource": "not-a-block-in-empty-schema"
+}"#
+    let body = parse_json_with_schema(doc, schema, ParseOptions.standard()) catch { _ => { assert false; Body.empty() } }
+    assert body.find_blocks("service").len() == 1u64
+    assert body.has_attr("resource")
+    assert schema.label_count("service") == .Some(1u64)
+    assert schema.label_count("missing") == .None
+}
+
+test "json_syntax: Value JSON encode/decode round-trip and error diagnostics" {
+    let m: Map<str, Value> = Map.new<str, Value>()
+    m.insert("null_v", .Null)
+    m.insert("bool_v", .Bool(true))
+    m.insert("int_v", Value.int(-42i64))
+    m.insert("float_v", .Number(3.5))
+    m.insert("str_v", .String("hello \"world\"\n"))
+    m.insert("list_v", .Tuple([Value.int(1i64), .String("two")]))
+    let v = Value.Object(move m)
+
+    let encoded = encode_json_value(v) catch { _ => { assert false; "" } }
+    let decoded = parse_json_value(encoded) catch { _ => { assert false; .Null } }
+    assert decoded == v
+
+    let bad_root: Result<Body, ParseError> = try { .Ok(parse_json("[1, 2, 3]")?) } catch { e => .Err(e) }
+    match bad_root {
+        .Err(e) => assert e.kind == .InvalidJson,
+        .Ok(_) => assert false,
+    }
+
+    let bad_json: Result<Body, ParseError> = try { .Ok(parse_json("{ invalid }")?) } catch { e => .Err(e) }
+    match bad_json {
+        .Err(e) => assert e.kind == .InvalidJson,
+        .Ok(_) => assert false,
+    }
+}

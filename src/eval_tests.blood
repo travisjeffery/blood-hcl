@@ -1,0 +1,344 @@
+/// Comprehensive evaluation tests: operators, indexing, splats, `for` comprehensions,
+/// template unwrapping & whitespace stripping, `try`/`can`, standard functions, custom functions,
+/// and step/depth budgets (`src/eval.blood`, `src/functions.blood`).
+namespace hcl
+
+priv fn assert_eval_eq(expr_src: str, ctx: EvalContext, expected: Value) {
+    let got: Result<Value, Error> = try {
+        .Ok(eval_expr_str(expr_src, ctx)?)
+    } catch {
+        e => .Err(e),
+    }
+    match got {
+        .Ok(v) => assert v == expected,
+        .Err(_) => assert false,
+    }
+}
+
+priv fn assert_eval_err_kind(expr_src: str, ctx: EvalContext, expected: EvalErrorKind) {
+    let parsed = parse_expr(expr_src) catch { _ => { assert false; Expr.Null { span: Span.zero() } } }
+    let got: Result<Value, EvalError> = try {
+        .Ok(eval_expr(parsed, ctx)?)
+    } catch {
+        e => .Err(e),
+    }
+    match got {
+        .Err(e) => assert e.kind == expected,
+        .Ok(_) => assert false,
+    }
+}
+
+test "eval: arithmetic, unary, relational, equality, and short-circuiting logic" {
+    let ctx = EvalContext.new().with_var("x", .Null)
+    assert_eval_eq("1 + 2 * 3", ctx, Value.int(7i64))
+    assert_eval_eq("(1 + 2) * 3", ctx, Value.int(9i64))
+    assert_eval_eq("10 - 3 - 2", ctx, Value.int(5i64))
+    assert_eval_eq("7 / 2", ctx, .Number(3.5))
+    assert_eval_eq("7 % 3", ctx, Value.int(1i64))
+    assert_eval_eq("-7 % 3", ctx, Value.int(-1i64))
+    assert_eval_eq("-(4 + 5)", ctx, Value.int(-9i64))
+    assert_eval_eq("!false", ctx, .Bool(true))
+    assert_eval_eq("1 == 1 && 1 != \"1\" && null == null", ctx, .Bool(true))
+    assert_eval_eq("{ a = 1, b = 2 } == { b = 2, a = 1 }", ctx, .Bool(true))
+    assert_eval_eq("2 < 3 && 3 <= 3 && 4 > 3 && 4 >= 4", ctx, .Bool(true))
+
+    // Short-circuiting `&&`, `||`, and ternary conditional
+    assert_eval_eq("x != null && x.missing == 1", ctx, .Bool(false))
+    assert_eval_eq("x == null || (1 / 0 == 1)", ctx, .Bool(true))
+    assert_eval_eq("true ? 10 : 1 / 0", ctx, Value.int(10i64))
+    assert_eval_eq("false ? 1 / 0 : 20", ctx, Value.int(20i64))
+
+    // Error cases
+    assert_eval_err_kind("1 / 0", ctx, .DivisionByZero)
+    assert_eval_err_kind("1 % 0", ctx, .ModuloByZero)
+    assert_eval_err_kind("\"a\" < \"b\"", ctx, .TypeMismatch)
+    assert_eval_err_kind("1 + true", ctx, .TypeMismatch)
+    assert_eval_err_kind("!1", ctx, .TypeMismatch)
+    assert_eval_err_kind("unknown_var", ctx, .UnknownVariable)
+}
+
+test "eval: object key semantics, attribute access, and indexing" {
+    let ctx = EvalContext.new().with_var("k", .String("dynamic"))
+    let expected_obj: Map<str, Value> = Map.new<str, Value>()
+    expected_obj.insert("k", Value.int(1i64))
+    expected_obj.insert("dynamic", Value.int(2i64))
+    expected_obj.insert("k-dynamic", Value.int(3i64))
+    assert_eval_eq(r#"{ k = 1, (k) = 2, "k-${k}" = 3 }"#, ctx, .Object(move expected_obj))
+
+    assert_eval_eq("[10, 20, 30][1]", ctx, Value.int(20i64))
+    assert_eval_eq("[[1, 2], [3, 4]].1.0", ctx, Value.int(3i64))
+    assert_eval_eq("{ a = { b = 99 } }.a[\"b\"]", ctx, Value.int(99i64))
+
+    assert_eval_err_kind("[1, 2][5]", ctx, .IndexOutOfBounds)
+    assert_eval_err_kind("[1, 2][-1]", ctx, .InvalidIndex)
+    assert_eval_err_kind("[1, 2][1.5]", ctx, .InvalidIndex)
+    assert_eval_err_kind("[1, 2][\"0\"]", ctx, .InvalidIndex)
+    assert_eval_err_kind("{ a = 1 }.b", ctx, .NoSuchField)
+    assert_eval_err_kind("{ a = 1 }[\"b\"]", ctx, .NoSuchKey)
+    assert_eval_err_kind("{ a = 1 }[0]", ctx, .InvalidIndex)
+    assert_eval_err_kind("42[0]", ctx, .TypeMismatch)
+}
+
+test "eval: HCL2 splats (.*, [*], null, single-value wrapping, and chained splats)" {
+    let items_val = parse_json_value(r#"[
+        {"name": "a", "tags": ["x", "y"]},
+        {"name": "b", "tags": ["z"]}
+    ]"#) catch { _ => { assert false; .Null } }
+    let single_val = parse_json_value(r#"{"name": "solo"}"#) catch { _ => { assert false; .Null } }
+
+    let ctx = EvalContext.new()
+        .with_var("items", move items_val)
+        .with_var("single", move single_val)
+        .with_var("nothing", .Null)
+
+    // Attr splat and full splat over tuple
+    assert_eval_eq("items.*.name", ctx, .Tuple([.String("a"), .String("b")]))
+    assert_eval_eq("items[*].name", ctx, .Tuple([.String("a"), .String("b")]))
+
+    // Null splat yields empty tuple
+    assert_eval_eq("nothing.*.name", ctx, .Tuple([]))
+    assert_eval_eq("nothing[*].name", ctx, .Tuple([]))
+
+    // Non-tuple, non-null value wraps into 1-element tuple
+    assert_eval_eq("single[*].name", ctx, .Tuple([.String("solo")]))
+    assert_eval_eq("single.*.name", ctx, .Tuple([.String("solo")]))
+
+    // Key HCL2 distinction: `.*` stops before `[0]`, `[*]` applies `[0]` to every element
+    assert_eval_eq("items.*.tags[0]", ctx, .Tuple([.String("x"), .String("y")]))
+    assert_eval_eq("items[*].tags[0]", ctx, .Tuple([.String("x"), .String("z")]))
+}
+
+test "eval: for comprehensions with filters, grouping, deterministic order, and shadowing" {
+    let ctx = EvalContext.new().with_var("v", .String("outer"))
+
+    assert_eval_eq(r#"[for i, v in ["a", "b", "c"] : "${i}:${v}" if i != 1]"#, ctx, .Tuple([.String("0:a"), .String("2:c")]))
+    // Outer `v` must remain untouched after shadowing
+    assert_eval_eq("v", ctx, .String("outer"))
+
+    // Object iteration uses deterministic lexicographical key order
+    assert_eval_eq(r#"[for k, val in { z = 1, a = 2, m = 3 } : "${k}=${val}"]"#, ctx, .Tuple([.String("a=2"), .String("m=3"), .String("z=1")]))
+
+    // Grouping with `...`
+    let grouped = eval_expr_str("{for x in [\"ant\", \"ape\", \"bat\"] : substr(x, 0, 1) => x...}", ctx) catch { _ => { assert false; .Null } }
+    assert grouped.get("a") == .Some(.Tuple([.String("ant"), .String("ape")]))
+    assert grouped.get("b") == .Some(.Tuple([.String("bat")]))
+
+    // Duplicate key without `...` fails with DuplicateKey
+    assert_eval_err_kind("{for x in [\"ant\", \"ape\"] : substr(x, 0, 1) => x}", ctx, .DuplicateKey)
+}
+
+test "eval: template unwrapping, whitespace stripping, and nested directives" {
+    let ctx = EvalContext.new()
+        .with_var("n", Value.int(42i64))
+        .with_var("flag", .Bool(true))
+        .with_var("xs", .Tuple([.String("one"), .String("two")]))
+        .with_var("padded", .String("  keep  "))
+
+    // Template unwrap preserves exact non-string types
+    assert_eval_eq(r#""${n}""#, ctx, Value.int(42i64))
+    assert_eval_eq(r#""${flag}""#, ctx, .Bool(true))
+    assert_eval_eq(r#""${xs}""#, ctx, .Tuple([.String("one"), .String("two")]))
+    assert_eval_eq(r#""${null}""#, ctx, .Null)
+
+    // Non-unwrapping cases (surrounding text or heredoc) produce strings
+    assert_eval_eq(r#"" ${~n~} ""#, ctx, .String("42"))
+    assert_eval_eq(r#""hello   ${~ padded ~}   world""#, ctx, .String("hello  keep  world"))
+    assert_eval_eq(r#"<<EOF
+${n}
+EOF"#, ctx, .String("42\n"))
+
+    // Strip markers still trim surrounding literals even when `%{if}` condition is false
+    assert_eval_eq(r#""left   %{~if false}mid%{endif~}   right""#, ctx, .String("leftright"))
+
+    // `%{if}` / `%{else}` and `%{for}` directives
+    assert_eval_eq(r#""%{if flag}yes%{else}no%{endif}""#, ctx, .String("yes"))
+    assert_eval_eq(r#""%{if !flag}yes%{else}no%{endif}""#, ctx, .String("no"))
+    let loop_tpl = r#""%{for i, x in xs~}%{if i > 0}, %{endif}${x}%{endfor}""#
+    assert_eval_eq(loop_tpl, ctx, .String("one, two"))
+
+    // Raw template evaluation helper (`eval_template_str`)
+    let raw_v = eval_template_str(r"${n}", ctx) catch { _ => { assert false; .Null } }
+    assert raw_v == Value.int(42i64)
+}
+
+test "eval: try and can special forms and budget safety" {
+    let obj = parse_json_value(r#"{"present": "ok"}"#) catch { _ => { assert false; .Null } }
+    let ctx = EvalContext.new().with_var("obj", move obj)
+
+    assert_eval_eq(r#"try(obj.missing, 1 / 0, obj.present, "fallback")"#, ctx, .String("ok"))
+    assert_eval_eq(r#"try(obj.missing, "fallback")"#, ctx, .String("fallback"))
+    assert_eval_eq("can(obj.present)", ctx, .Bool(true))
+    assert_eval_eq("can(obj.missing)", ctx, .Bool(false))
+    assert_eval_eq("can(1 / 0)", ctx, .Bool(false))
+
+    // `try` and `can` must NEVER swallow BudgetExceeded
+    let tight = EvalContext.new().with_max_steps(10u64)
+    assert_eval_err_kind(r#"try([for x in range(100) : x], "nope")"#, tight, .BudgetExceeded)
+    assert_eval_err_kind("can([for x in range(100) : x])", tight, .BudgetExceeded)
+}
+
+test "eval: standard numeric and string functions" {
+    let ctx = EvalContext.new()
+    // Numeric
+    assert_eval_eq("abs(-7.5)", ctx, .Number(7.5))
+    assert_eval_eq("ceil(2.1)", ctx, Value.int(3i64))
+    assert_eval_eq("floor(2.9)", ctx, Value.int(2i64))
+    assert_eval_eq("round(2.6)", ctx, Value.int(3i64))
+    assert_eval_eq("signum(-5)", ctx, Value.int(-1i64))
+    assert_eval_eq("signum(0)", ctx, Value.int(0i64))
+    assert_eval_eq("signum(9)", ctx, Value.int(1i64))
+    assert_eval_eq("min(5, -2, 9)", ctx, Value.int(-2i64))
+    assert_eval_eq("max([3, 12, 7]...)", ctx, Value.int(12i64))
+    assert_eval_eq("pow(2, 10)", ctx, Value.int(1024i64))
+    assert_eval_eq("log(16, 2)", ctx, Value.int(4i64))
+    assert_eval_eq("parseint(\"ff\", 16)", ctx, Value.int(255i64))
+    assert_eval_eq("parseint(\"-1010\", 2)", ctx, Value.int(-10i64))
+    assert_eval_eq("parseint(\"10\", 62)", ctx, Value.int(62i64))
+    assert_eval_eq("sum([1, 2, 3, 4])", ctx, Value.int(10i64))
+
+    // String
+    assert_eval_eq("upper(\"abC\")", ctx, .String("ABC"))
+    assert_eval_eq("lower(\"AbC\")", ctx, .String("abc"))
+    assert_eval_eq("title(\"hello world\")", ctx, .String("Hello World"))
+    assert_eval_eq("trim(\"?!hello!?\", \"?!\")", ctx, .String("hello"))
+    assert_eval_eq("trimprefix(\"pre_val\", \"pre_\")", ctx, .String("val"))
+    assert_eval_eq("trimsuffix(\"val_suf\", \"_suf\")", ctx, .String("val"))
+    assert_eval_eq("trimspace(\"  \\t hi \\n \")", ctx, .String("hi"))
+    assert_eval_eq("chomp(\"hi\\r\\n\\n\")", ctx, .String("hi"))
+    assert_eval_eq("split(\",\", \"a,b,c\")", ctx, .Tuple([.String("a"), .String("b"), .String("c")]))
+    assert_eval_eq("join(\"-\", [\"a\", \"b\"], [1, true])", ctx, .String("a-b-1-true"))
+    assert_eval_eq("replace(\"a-b-c\", \"-\", \"_\")", ctx, .String("a_b_c"))
+    assert_eval_eq("substr(\"abcdef\", 1, 3)", ctx, .String("bcd"))
+    assert_eval_eq("substr(\"abcdef\", -2, -1)", ctx, .String("ef"))
+    assert_eval_eq("strrev(\"abc\")", ctx, .String("cba"))
+    assert_eval_eq("startswith(\"hello\", \"he\")", ctx, .Bool(true))
+    assert_eval_eq("endswith(\"hello\", \"lo\")", ctx, .Bool(true))
+    assert_eval_eq("strcontains(\"hello\", \"ell\")", ctx, .Bool(true))
+    assert_eval_eq("indent(2, \"a\\nb\\nc\")", ctx, .String("a\n  b\n  c"))
+    assert_eval_eq("format(\"%s=%04d %.2f %x %t %%\", \"id\", 7, 3.14159, 255, true)", ctx, .String("id=0007 3.14 ff true %"))
+    assert_eval_eq("formatlist(\"%s:%d\", \"host\", [80, 443])", ctx, .Tuple([.String("host:80"), .String("host:443")]))
+}
+
+test "eval: standard collection, encoding, and conversion functions" {
+    let ctx = EvalContext.new()
+    assert_eval_eq("length(\"hello\")", ctx, Value.int(5i64))
+    assert_eval_eq("length([1, 2, 3])", ctx, Value.int(3i64))
+    assert_eval_eq("length({ a = 1, b = 2 })", ctx, Value.int(2i64))
+    assert_eval_eq("concat([1, 2], [3], [4, 5])", ctx, .Tuple([Value.int(1i64), Value.int(2i64), Value.int(3i64), Value.int(4i64), Value.int(5i64)]))
+    assert_eval_eq("flatten([[1, [2]], [], [3]])", ctx, .Tuple([Value.int(1i64), Value.int(2i64), Value.int(3i64)]))
+    assert_eval_eq("coalesce(null, \"\", \"win\", \"lose\")", ctx, .String("win"))
+    assert_eval_eq("coalescelist([], [1, 2], [3])", ctx, .Tuple([Value.int(1i64), Value.int(2i64)]))
+    assert_eval_eq("compact([\"a\", \"\", null, \"b\"])", ctx, .Tuple([.String("a"), .String("b")]))
+    assert_eval_eq("contains([1, 2, 3], 2)", ctx, .Bool(true))
+    assert_eval_eq("distinct([\"a\", \"b\", \"a\", \"c\", \"b\"])", ctx, .Tuple([.String("a"), .String("b"), .String("c")]))
+    assert_eval_eq("element([\"x\", \"y\", \"z\"], 4)", ctx, .String("y"))
+    assert_eval_eq("index([\"x\", \"y\", \"z\"], \"z\")", ctx, Value.int(2i64))
+    assert_eval_eq("keys({ c = 3, a = 1, b = 2 })", ctx, .Tuple([.String("a"), .String("b"), .String("c")]))
+    assert_eval_eq("values({ c = 3, a = 1, b = 2 })", ctx, .Tuple([Value.int(1i64), Value.int(2i64), Value.int(3i64)]))
+    assert_eval_eq("lookup({ a = 1 }, \"a\", 9)", ctx, Value.int(1i64))
+    assert_eval_eq("lookup({ a = 1 }, \"b\", 9)", ctx, Value.int(9i64))
+    let merged_exp = parse_json_value(r#"{"a":1,"b":20,"c":30}"#) catch { _ => { assert false; .Null } }
+    assert_eval_eq("merge({ a = 1, b = 2 }, { b = 20, c = 30 })", ctx, merged_exp)
+    assert_eval_eq("reverse([1, 2, 3])", ctx, .Tuple([Value.int(3i64), Value.int(2i64), Value.int(1i64)]))
+    assert_eval_eq("slice([10, 20, 30, 40], 1, 3)", ctx, .Tuple([Value.int(20i64), Value.int(30i64)]))
+    assert_eval_eq("sort([\"c\", \"a\", \"b\"])", ctx, .Tuple([.String("a"), .String("b"), .String("c")]))
+    assert_eval_eq("range(3)", ctx, .Tuple([Value.int(0i64), Value.int(1i64), Value.int(2i64)]))
+    assert_eval_eq("range(1, 7, 2)", ctx, .Tuple([Value.int(1i64), Value.int(3i64), Value.int(5i64)]))
+    assert_eval_eq("range(3, 0, -1)", ctx, .Tuple([Value.int(3i64), Value.int(2i64), Value.int(1i64)]))
+    let zip_exp = parse_json_value(r#"{"a":1,"b":2}"#) catch { _ => { assert false; .Null } }
+    assert_eval_eq("zipmap([\"a\", \"b\"], [1, 2])", ctx, zip_exp)
+    assert_eval_eq("chunklist([1, 2, 3, 4, 5], 2)", ctx, .Tuple([.Tuple([Value.int(1i64), Value.int(2i64)]), .Tuple([Value.int(3i64), Value.int(4i64)]), .Tuple([Value.int(5i64)])]))
+    assert_eval_eq("one([])", ctx, .Null)
+    assert_eval_eq("one([42])", ctx, Value.int(42i64))
+    assert_eval_eq("alltrue([true, true])", ctx, .Bool(true))
+    assert_eval_eq("anytrue([false, true])", ctx, .Bool(true))
+    assert_eval_eq("setunion([1, 2], [2, 3])", ctx, .Tuple([Value.int(1i64), Value.int(2i64), Value.int(3i64)]))
+    assert_eval_eq("setintersection([1, 2, 3], [2, 3, 4])", ctx, .Tuple([Value.int(2i64), Value.int(3i64)]))
+    assert_eval_eq("setsubtract([1, 2, 3], [2])", ctx, .Tuple([Value.int(1i64), Value.int(3i64)]))
+
+    // Encoding and conversion
+    let json_exp = parse_json_value(r#"{"a":[1,true,null]}"#) catch { _ => { assert false; .Null } }
+    assert_eval_eq("jsondecode(jsonencode({ a = [1, true, null] }))", ctx, json_exp)
+    assert_eval_eq("base64decode(base64encode(\"hello hcl\"))", ctx, .String("hello hcl"))
+    assert_eval_eq("urlencode(\"a b&c=1\")", ctx, .String("a%20b%26c%3D1"))
+    assert_eval_eq("tostring(123)", ctx, .String("123"))
+    assert_eval_eq("tonumber(\"42.5\")", ctx, .Number(42.5))
+    assert_eval_eq("tobool(\"true\")", ctx, .Bool(true))
+    assert_eval_eq("tolist(null)", ctx, .Null)
+    assert_eval_eq("tomap(null)", ctx, .Null)
+}
+
+priv fn custom_fail_fn(_args: Vec<Value>) -> Result<Value, EvalError> {
+    .Err(EvalError.custom("boom from custom function"))
+}
+
+priv fn custom_add_ten(args: Vec<Value>) -> Result<Value, EvalError> {
+    if args.len() != 1u64 {
+        return .Err(EvalError.wrong_arity("add_ten expects 1 arg"))
+    }
+    let .Some(n) = args[0u64].as_f64() else {
+        return .Err(EvalError.type_mismatch("add_ten expects number"))
+    }
+    .Ok(.Number(n + 10.0))
+}
+
+test "eval: custom functions, body to_value with repeated blocks, and depth/budget limits" {
+    let ctx = EvalContext.new()
+        .with_func("add_ten", custom_add_ten)
+        .with_func("fail_now", custom_fail_fn)
+
+    assert_eval_eq("add_ten(5)", ctx, Value.int(15i64))
+    assert_eval_err_kind("fail_now()", ctx, .Custom)
+    assert_eval_err_kind("no_such_fn()", ctx, .UnknownFunction)
+
+    let doc = r#"
+version = add_ten(1)
+ingress {
+  port = 80
+}
+ingress {
+  port = 443
+}
+"#
+    let eb = eval_str(doc, ctx) catch { _ => { assert false; EvaluatedBody { attributes: Map.new<str, Value>(), blocks: [] } } }
+    assert eb.get_attr("version") == .Some(Value.int(11i64))
+    let as_val = eb.to_value()
+    let .Some(.Tuple(ingresses)) = as_val.get("ingress") else { assert false; return }
+    assert ingresses.len() == 2u64
+    assert ingresses[0u64].get("port") == .Some(Value.int(80i64))
+    assert ingresses[1u64].get("port") == .Some(Value.int(443i64))
+
+    // Depth exceeded
+    let shallow = EvalContext.new().with_max_depth(3u64)
+    assert_eval_err_kind("1 + (2 + (3 + (4 + 5)))", shallow, .DepthExceeded)
+
+    // Budget exceeded lifted to Error.BudgetExceeded
+    let tight = EvalContext.new().with_max_steps(5u64)
+    let res: Result<Value, Error> = try {
+        .Ok(eval_expr_str("1 + 2 + 3 + 4 + 5 + 6 + 7", tight)?)
+    } catch {
+        e => .Err(e),
+    }
+    assert res is .Err(.BudgetExceeded)
+}
+
+test "eval: format verbs and standard function error paths" {
+    let ctx = EvalContext.new()
+    assert_eval_eq(r#"format("%-5s|%+d|% d|%X|%o|%b|%q|%.3s|%g|%v|%#v", "hi", 3, 4, 255, 8, 5, "a\"b", "abcdef", 2.5, [1], { a = 1 })"#, ctx, .String("hi   |+3| 4|FF|10|101|\"a\\\"b\"|abc|2.5|[1]|{\"a\":1}"))
+
+    assert_eval_err_kind("range(0, 5, 0)", ctx, .InvalidArgument)
+    assert_eval_err_kind("one([1, 2])", ctx, .InvalidArgument)
+    assert_eval_err_kind("element([], 0)", ctx, .InvalidArgument)
+    assert_eval_err_kind("slice([1, 2], 1, 5)", ctx, .IndexOutOfBounds)
+    assert_eval_err_kind("lookup({ a = 1 }, \"missing\")", ctx, .NoSuchKey)
+    assert_eval_err_kind("index([1, 2], 9)", ctx, .InvalidArgument)
+    assert_eval_err_kind("jsondecode(\"{bad\")", ctx, .InvalidArgument)
+    assert_eval_err_kind("base64decode(\"!!!\")", ctx, .InvalidArgument)
+    assert_eval_err_kind("tonumber(\"abc\")", ctx, .InvalidArgument)
+    assert_eval_err_kind("tobool(\"maybe\")", ctx, .InvalidArgument)
+    assert_eval_err_kind("parseint(\"zz\", 16)", ctx, .InvalidArgument)
+    assert_eval_err_kind("log(-1, 2)", ctx, .InvalidArgument)
+    assert_eval_err_kind("abs(1, 2)", ctx, .WrongArity)
+    assert_eval_err_kind("format(\"%z\", 1)", ctx, .InvalidArgument)
+    assert_eval_err_kind("format(\"%d\", 1, 2)", ctx, .WrongArity)
+}

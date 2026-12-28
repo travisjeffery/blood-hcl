@@ -1,0 +1,74 @@
+/// Unit tests for `Pos`, `Span`, diagnostics, numeric formatting, and `Value` (`src/value.blood`).
+namespace hcl
+
+test "value: Pos, Span, and error Show formatting" {
+    let p1 = Pos.new(0u64, 1u64, 1u64)
+    let p2 = Pos.new(5u64, 2u64, 4u64)
+    assert p1 == Pos.zero()
+    assert std.text.show(p1) == "1:1"
+    let sp = Span.merge(Span.point(p1), Span.point(p2))
+    assert std.text.show(sp) == "1:1..2:4"
+
+    let pe = ParseError.new(.UnexpectedToken, "bad token", sp)
+    assert std.text.show(pe) == "parse error at 1:1: bad token"
+
+    let ee1 = EvalError.new(.UnknownVariable, "missing x")
+    assert std.text.show(ee1) == "eval error: missing x"
+    let ee2 = ee1.with_span(sp)
+    assert std.text.show(ee2) == "eval error at 1:1: missing x"
+
+    let err_p = Error.Parse(pe)
+    assert std.text.show(err_p) == "parse error at 1:1: bad token"
+    let err_e = Error.Eval(ee2)
+    assert std.text.show(err_e) == "eval error at 1:1: missing x"
+    assert std.text.show(Error.BudgetExceeded) == "eval error: step budget exceeded"
+}
+
+test "value: canonical number formatting and exact integer extraction" {
+    assert format_number(0.0) == "0"
+    assert format_number(-0.0) == "0"
+    assert format_number(42.0) == "42"
+    assert format_number(-9007199254740992.0) == "-9007199254740992"
+    assert format_number(9007199254740992.0) == "9007199254740992"
+    assert format_number(3.25) == "3.25"
+
+    assert Value.int(42i64).as_i64() == .Some(42i64)
+    assert Value.Number(3.5).as_i64() == .None
+    assert Value.String("42").as_i64() == .None
+}
+
+test "value: constructors, accessors, Show, Eq, and coerce_string" {
+    let m: Map<str, Value> = Map.new<str, Value>()
+    m.insert("a", Value.int(1i64))
+    m.insert("b", .String("hi\n\u{07}é"))
+    let obj = Value.Object(move m)
+    assert !obj.is_null()
+    assert Value.Null.is_null()
+    assert obj.type_name() == "object"
+    assert Value.empty_object().as_object() is .Some(_)
+    assert obj.get("a") == .Some(Value.int(1i64))
+    assert obj.get_view("a") is .Some(_)
+    assert obj.get("missing") == .None
+
+    let tup = Value.Tuple([.Bool(true), Value.uint(7u64)])
+    assert tup.type_name() == "tuple"
+    assert tup.at(0u64) == .Some(.Bool(true))
+    assert tup.at_view(1u64) is .Some(_)
+    assert tup.at(9u64) == .None
+    assert std.text.show(tup) == "[true, 7]"
+
+    let s_val = Value.String("hi\n\u{07}é")
+    assert s_val.as_str() == .Some("hi\n\u{07}é")
+    assert s_val.as_str_view() is .Some(_)
+    assert std.text.show(s_val) == r#""hi\n\u0007é""#
+
+    let c1 = Value.int(9i64).coerce_string() catch { _ => { assert false; "" } }
+    assert c1 == "9"
+    let c2 = Value.Bool(false).coerce_string() catch { _ => { assert false; "" } }
+    assert c2 == "false"
+    let c3: Result<str, EvalError> = try { .Ok(Value.Null.coerce_string()?) } catch { e => .Err(e) }
+    match c3 {
+        .Err(e) => assert e.kind == .TypeMismatch,
+        .Ok(_) => assert false,
+    }
+}

@@ -1,0 +1,324 @@
+/// Property-based tests using `pkg/verify` proving round-trip fidelity, formatter idempotency,
+/// JSON codec equivalence, deterministic map iteration, and no-panic fuzzing across all parsers.
+namespace hcl
+
+/// Draw an arbitrary byte vector up to `max_len` bytes from `t`.
+priv fn draw_bytes(mut t: std.Tape, max_len: u64) -> Vec<u8> {
+    let n = t.uint_span(0u64, max_len)
+    let out: Vec<u8> = []
+    for _ in 0u64..n {
+        out.push(t.draw<u8>())
+    }
+    out
+}
+
+/// Draw a tricky ASCII string containing quotes, backslashes, newlines, `$`, `%`, `{`, `}`,
+/// and control bytes to stress HCL2 string/template escaping.
+priv fn draw_tricky_string(mut t: std.Tape, max_len: u64) -> str {
+    let alphabet = "ab01\"\\\n\r\t$%{}~ \u{01}\u{1F}"
+    let n = t.uint_span(0u64, max_len)
+    let out: str = ""
+    for _ in 0u64..n {
+        let idx = t.uint_span(0u64, alphabet.len() - 1u64)
+        let b = alphabet.byte(idx)
+        if b < 128u8 {
+            std.text.push_byte(mut out, b)
+        }
+    }
+    out
+}
+
+/// Draw a random valid HCL2 identifier.
+priv fn draw_ident(mut t: std.Tape) -> str {
+    let names: [str; 8] = ["alpha", "beta", "gamma", "delta", "env", "region", "service", "count_x"]
+    let idx = t.uint_span(0u64, 7u64)
+    names[idx].clone()
+}
+
+/// Draw a random `Value` tree bounded by `depth` (exact finite JSON-compatible values).
+priv fn draw_value(mut t: std.Tape, depth: u64) -> Value {
+    let max_kind = if depth == 0u64 { 3u64 } else { 5u64 }
+    let kind = t.uint_span(0u64, max_kind)
+    if kind == 0u64 {
+        .Null
+    } else if kind == 1u64 {
+        .Bool(t.draw<bool>())
+    } else if kind == 2u64 {
+        let n = t.uint_span(0u64, 10_000u64).to_i64() - 5000i64
+        Value.int(n)
+    } else if kind == 3u64 {
+        .String(draw_tricky_string(mut t, 20u64))
+    } else if kind == 4u64 {
+        let len = t.uint_span(0u64, 4u64)
+        let xs: Vec<Value> = []
+        for _ in 0u64..len {
+            xs.push(draw_value(mut t, depth - 1u64))
+        }
+        .Tuple(move xs)
+    } else {
+        let len = t.uint_span(0u64, 4u64)
+        let m: Map<str, Value> = Map.new<str, Value>()
+        for _ in 0u64..len {
+            let k = draw_ident(mut t)
+            let v = draw_value(mut t, depth - 1u64)
+            m.insert(move k, move v)
+        }
+        .Object(move m)
+    }
+}
+
+/// Generate a random valid HCL2 expression AST bounded by `depth` that always evaluates cleanly
+/// (no division by zero or type errors) in an empty context with variables `a = 3, b = 5, flag = true`.
+priv fn draw_safe_expr(mut t: std.Tape, depth: u64) -> Expr {
+    if depth == 0u64 {
+        let leaf = t.uint_span(0u64, 4u64)
+        if leaf == 0u64 {
+            let n = t.uint_span(1u64, 20u64)
+            let s: str = ""
+            std.text.push_u64(mut s, n)
+            return .Number { value: n.to_f64(), raw: move s, span: Span.zero() }
+        } else if leaf == 1u64 {
+            return .Var { name: "a", span: Span.zero() }
+        } else if leaf == 2u64 {
+            return .Var { name: "b", span: Span.zero() }
+        } else if leaf == 3u64 {
+            return .String { value: draw_tricky_string(mut t, 12u64), span: Span.zero() }
+        } else {
+            return .Bool { value: t.draw<bool>(), span: Span.zero() }
+        }
+    }
+
+    let kind = t.uint_span(0u64, 4u64)
+    if kind == 0u64 {
+        // Numeric binary expression
+        let op_idx = t.uint_span(0u64, 2u64)
+        let op: BinaryOp = if op_idx == 0u64 { .Add } else if op_idx == 1u64 { .Sub } else { .Mul }
+        let l = draw_num_expr(mut t, depth - 1u64)
+        let r = draw_num_expr(mut t, depth - 1u64)
+        .Binary { op, left: move l, right: move r, span: Span.zero() }
+    } else if kind == 1u64 {
+        // Conditional expression
+        let cond_b = t.draw<bool>()
+        let then_e = draw_safe_expr(mut t, depth - 1u64)
+        let else_e = draw_safe_expr(mut t, depth - 1u64)
+        .Conditional {
+            cond: .Bool { value: cond_b, span: Span.zero() },
+            then_expr: move then_e,
+            else_expr: move else_e,
+            span: Span.zero(),
+        }
+    } else if kind == 2u64 {
+        // Tuple constructor
+        let n = t.uint_span(0u64, 3u64)
+        let elems: Vec<Expr> = []
+        for _ in 0u64..n {
+            elems.push(draw_safe_expr(mut t, depth - 1u64))
+        }
+        .TupleCons { elems: move elems, span: Span.zero() }
+    } else if kind == 3u64 {
+        // Object constructor
+        let n = t.uint_span(0u64, 3u64)
+        let items: Vec<ObjectItem> = []
+        for i in 0u64..n {
+            let k: str = "k_${i}"
+            let v = draw_safe_expr(mut t, depth - 1u64)
+            items.push(ObjectItem {
+                key: .Ident { name: move k, span: Span.zero() },
+                value: move v,
+                span: Span.zero(),
+            })
+        }
+        .ObjectCons { items: move items, span: Span.zero() }
+    } else {
+        // For-tuple comprehension
+        let inner = draw_num_expr(mut t, 0u64)
+        .ForTuple {
+            key_var: .None,
+            val_var: "item",
+            coll: .TupleCons {
+                elems: [
+                    .Number { value: 1.0, raw: "1", span: Span.zero() },
+                    .Number { value: 2.0, raw: "2", span: Span.zero() },
+                ],
+                span: Span.zero(),
+            },
+            val_expr: .Binary {
+                op: .Add,
+                left: .Var { name: "item", span: Span.zero() },
+                right: move inner,
+                span: Span.zero(),
+            },
+            cond: .None,
+            span: Span.zero(),
+        }
+    }
+}
+
+/// Draw a numeric-only expression AST guaranteed to evaluate to `Value.Number`.
+priv fn draw_num_expr(mut t: std.Tape, depth: u64) -> Expr {
+    if depth == 0u64 {
+        let pick = t.uint_span(0u64, 2u64)
+        if pick == 0u64 {
+            let n = t.uint_span(1u64, 15u64)
+            let s: str = ""
+            std.text.push_u64(mut s, n)
+            .Number { value: n.to_f64(), raw: move s, span: Span.zero() }
+        } else if pick == 1u64 {
+            .Var { name: "a", span: Span.zero() }
+        } else {
+            .Var { name: "b", span: Span.zero() }
+        }
+    } else {
+        let op_idx = t.uint_span(0u64, 3u64)
+        if op_idx == 3u64 {
+            let inner = draw_num_expr(mut t, depth - 1u64)
+            .Unary { op: .Neg, operand: move inner, span: Span.zero() }
+        } else {
+            let op: BinaryOp = if op_idx == 0u64 { .Add } else if op_idx == 1u64 { .Sub } else { .Mul }
+            let l = draw_num_expr(mut t, depth - 1u64)
+            let r = draw_num_expr(mut t, depth - 1u64)
+            .Binary { op, left: move l, right: move r, span: Span.zero() }
+        }
+    }
+}
+
+test "verify: quoted string format -> parse -> eval round-trips arbitrary tricky strings" {
+    verify.property(seed: 101u64, trials: 200u64) { mut t =>
+        let raw = draw_tricky_string(mut t, 40u64)
+        let formatted = format_expr(.String { value: raw.clone(), span: Span.zero() })
+        let ctx = EvalContext.empty()
+        let res: Result<Value, Error> = try {
+            .Ok(eval_expr_str(formatted, ctx)?)
+        } catch {
+            e => .Err(e),
+        }
+        match res {
+            .Ok(.String(got)) => got == raw,
+            _ => false,
+        }
+    }
+}
+
+test "verify: formatter is idempotent and preserves evaluation semantics on generated documents" {
+    verify.property(seed: 202u64, trials: 150u64) { mut t =>
+        let attr_count = t.uint_span(1u64, 4u64)
+        let items: Vec<BodyItem> = []
+        for i in 0u64..attr_count {
+            let expr = draw_safe_expr(mut t, 2u64)
+            items.push(.Attribute(Attribute {
+                name: "attr_${i}",
+                expr: move expr,
+                leading_comments: [],
+                span: Span.zero(),
+            }))
+        }
+        let blk_expr = draw_safe_expr(mut t, 1u64)
+        let blk_body = Body {
+            items: [.Attribute(Attribute {
+                name: "inner",
+                expr: move blk_expr,
+                leading_comments: [],
+                span: Span.zero(),
+            })],
+            comments: [],
+            trailing_comments: [],
+            span: Span.zero(),
+        }
+        items.push(.Block(Block {
+            block_type: "resource",
+            labels: [
+                BlockLabel { value: "demo", kind: .Quoted, span: Span.zero() },
+                BlockLabel { value: "main", kind: .Ident, span: Span.zero() },
+            ],
+            body: move blk_body,
+            leading_comments: [],
+            span: Span.zero(),
+        }))
+        let body = Body {
+            items: move items,
+            comments: [],
+            trailing_comments: [],
+            span: Span.zero(),
+        }
+
+        let ctx = EvalContext.new()
+            .with_var("a", Value.int(3i64))
+            .with_var("b", Value.int(5i64))
+
+        let text1 = format_body(body)
+        let text2_res: Result<str, ParseError> = try { .Ok(format(text1)?) } catch { e => .Err(e) }
+        let .Ok(text2) = text2_res else { return false }
+        if text1 != text2 {
+            return false
+        }
+        let ev1: Result<EvaluatedBody, EvalError> = try { .Ok(eval_body(body, ctx)?) } catch { e => .Err(e) }
+        let ev2: Result<EvaluatedBody, Error> = try { .Ok(eval_str(text1, ctx)?) } catch { e => .Err(e) }
+        match (ev1, ev2) {
+            (.Ok(b1), .Ok(b2)) => b1 == b2,
+            _ => false,
+        }
+    }
+}
+
+test "verify: JSON Value encode/decode round-trip on arbitrary Value trees" {
+    verify.property(seed: 303u64, trials: 200u64) { mut t =>
+        let v = draw_value(mut t, 3u64)
+        let encoded: Result<str, EvalError> = try { .Ok(encode_json_value(v)?) } catch { e => .Err(e) }
+        let .Ok(json) = encoded else { return false }
+        let decoded: Result<Value, ParseError> = try { .Ok(parse_json_value(json)?) } catch { e => .Err(e) }
+        match decoded {
+            .Ok(v2) => v2 == v,
+            .Err(_) => false,
+        }
+    }
+}
+
+test "verify: no panic or trap across lexer, parser, JSON parser, and formatter on arbitrary UTF-8" {
+    verify.property(seed: 404u64, trials: 250u64) { mut t =>
+        let raw = draw_bytes(mut t, 96u64)
+        let s = std.text.from_utf8_lossy(raw.view_of())
+        let opts = ParseOptions { max_depth: 16u64 }
+
+        let _lex: Result<LexResult, ParseError> = try { .Ok(tokenize_with_depth(s, 16u64)?) } catch { e => .Err(e) }
+        let _body: Result<Body, ParseError> = try { .Ok(parse_with_options(s, opts)?) } catch { e => .Err(e) }
+        let _expr: Result<Expr, ParseError> = try { .Ok(parse_expr_with_options(s, opts)?) } catch { e => .Err(e) }
+        let _tpl: Result<Expr, ParseError> = try { .Ok(parse_template_with_options(s, opts)?) } catch { e => .Err(e) }
+        let _json: Result<Body, ParseError> = try { .Ok(parse_json_with_schema(s, JsonSchema.standard(), opts)?) } catch { e => .Err(e) }
+
+        if _body is .Ok(b) {
+            let formatted = format_body(b)
+            let _reparse: Result<Body, ParseError> = try { .Ok(parse_with_options(formatted, opts)?) } catch { e => .Err(e) }
+        }
+        true
+    }
+}
+
+test "verify: object key iteration order is independent of insertion order" {
+    verify.property(seed: 505u64, trials: 100u64) { mut t =>
+        let m1: Map<str, Value> = Map.new<str, Value>()
+        let m2: Map<str, Value> = Map.new<str, Value>()
+        let keys: [str; 5] = ["zebra", "alpha", "middle", "beta", "omega"]
+        let vals: Vec<i64> = []
+        for _ in 0u64..5u64 {
+            vals.push(t.uint_span(0u64, 100u64).to_i64())
+        }
+        // Forward insertion order
+        for i in 0u64..5u64 {
+            m1.insert(keys[i].clone(), Value.int(vals[i]))
+        }
+        // Reverse insertion order
+        let j: u64 = 5u64
+        while j > 0u64 {
+            j -= 1u64
+            m2.insert(keys[j].clone(), Value.int(vals[j]))
+        }
+        let ctx1 = EvalContext.new().with_var("m", .Object(move m1))
+        let ctx2 = EvalContext.new().with_var("m", .Object(move m2))
+        let r1: Result<Value, Error> = try { .Ok(eval_expr_str(r#"[for k, v in m : "${k}=${v}"]"#, ctx1)?) } catch { e => .Err(e) }
+        let r2: Result<Value, Error> = try { .Ok(eval_expr_str(r#"[for k, v in m : "${k}=${v}"]"#, ctx2)?) } catch { e => .Err(e) }
+        match (r1, r2) {
+            (.Ok(v1), .Ok(v2)) => v1 == v2,
+            _ => false,
+        }
+    }
+}

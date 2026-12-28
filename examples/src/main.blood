@@ -1,0 +1,143 @@
+/// Runnable examples demonstrating `hcl` parsing, canonical formatting, JSON syntax,
+/// template directives, `for` comprehensions, splats, standard functions, custom functions,
+/// and bounded evaluation.
+namespace hcl_examples
+
+/// Custom HCL2 function doubling a numeric argument.
+priv fn custom_double(args: Vec<hcl.Value>) -> Result<hcl.Value, hcl.EvalError> {
+    if args.len() != 1u64 {
+        return .Err(hcl.EvalError.wrong_arity("double expects 1 argument"))
+    }
+    let .Some(n) = args[0u64].as_f64() else {
+        return .Err(hcl.EvalError.type_mismatch("double expects a number"))
+    }
+    .Ok(.Number(n * 2.0))
+}
+
+/// Parse, format, and evaluate a native HCL2 configuration with blocks, templates, `for`
+/// comprehensions, splats, and standard + custom functions.
+pub fn demo_native_hcl() -> str fails { hcl.Error } {
+    let raw = r#"# Service deployment configuration
+region="us-east-1"
+replicas = double(base_replicas)
+
+resource "aws_instance" "web" {
+  ami           = "ami-0123456789"
+  instance_type = env == "prod" ? "c7g.xlarge" : "t4g.small"
+  tags = {
+    Name = upper("${service}-${env}")
+    Hosts = join(",", servers[*].host)
+  }
+  ports = [for p in raw_ports : p if p >= 80]
+  banner = <<-EOT
+    Service: ${service}
+    %{for i, s in servers~}
+    - [${i}] ${s.host}:${s.port}
+    %{endfor~}
+  EOT
+}
+"#
+
+    let formatted: str = try {
+        hcl.format(raw)?
+    } catch {
+        pe => fail .Parse(pe),
+    }
+
+    let s1: Map<str, hcl.Value> = Map.new<str, hcl.Value>()
+    s1.insert("host", .String("web-1.internal"))
+    s1.insert("port", hcl.Value.int(8080i64))
+    let s2: Map<str, hcl.Value> = Map.new<str, hcl.Value>()
+    s2.insert("host", .String("web-2.internal"))
+    s2.insert("port", hcl.Value.int(8081i64))
+
+    let ctx = hcl.EvalContext.new()
+        .with_var("env", .String("prod"))
+        .with_var("service", .String("billing"))
+        .with_var("base_replicas", hcl.Value.int(3i64))
+        .with_var("raw_ports", .Tuple([hcl.Value.int(22i64), hcl.Value.int(80i64), hcl.Value.int(443i64)]))
+        .with_var("servers", .Tuple([.Object(move s1), .Object(move s2)]))
+        .with_func("double", custom_double)
+
+    let evaled = hcl.eval_str(formatted, ctx)?
+    let replicas = evaled.get_attr("replicas") ?? .Null
+    let resources = evaled.find_blocks("resource")
+    let web = resources[0u64]
+    let itype = web.body.get_attr("instance_type") ?? .Null
+    let tags = web.body.get_attr("tags") ?? .Null
+    let hosts = tags.get("Hosts") ?? .Null
+    "replicas=${std.text.show(replicas)} type=${std.text.show(itype)} hosts=${std.text.show(hosts)}"
+}
+
+/// Parse and evaluate an HCL2 JSON (`.tf.json`) document with template interpolation.
+pub fn demo_json_syntax() -> str fails { hcl.Error } {
+    let tf_json = r#"{
+  "//": "Generated Terraform JSON configuration",
+  "resource": {
+    "aws_s3_bucket": {
+      "logs": {
+        "bucket": "${prefix}-audit-logs",
+        "force_destroy": "${env != \"prod\"}"
+      }
+    }
+  }
+}
+"#
+
+    let ctx = hcl.EvalContext.new()
+        .with_var("prefix", .String("acme"))
+        .with_var("env", .String("staging"))
+
+    let evaled = hcl.eval_json_str(tf_json, ctx)?
+    let val = evaled.to_value()
+    let bucket = val.get("resource") ?? .Null
+    let s3 = bucket.get("aws_s3_bucket") ?? .Null
+    let logs = s3.get("logs") ?? .Null
+    let name = logs.get("bucket") ?? .Null
+    let force = logs.get("force_destroy") ?? .Null
+    "bucket=${std.text.show(name)} force_destroy=${std.text.show(force)}"
+}
+
+/// Demonstrate bounded evaluation rejecting runaway comprehensions cleanly.
+pub fn demo_bounded_eval() -> bool {
+    let ctx = hcl.EvalContext.new().with_max_steps(25u64)
+    let res: Result<hcl.Value, hcl.Error> = try {
+        .Ok(hcl.eval_expr_str("[for x in range(100) : x * 2]", ctx)?)
+    } catch {
+        e => .Err(e),
+    }
+    res is .Err(.BudgetExceeded)
+}
+
+/// Run all `hcl_examples` demonstrations and print their results.
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    let native_out: str = try {
+        demo_native_hcl()?
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("native HCL demo failed: ${std.text.show(e)}")
+            return 1u8
+        },
+    }
+    let json_out: str = try {
+        demo_json_syntax()?
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("JSON syntax demo failed: ${std.text.show(e)}")
+            return 1u8
+        },
+    }
+    let bounded_ok = demo_bounded_eval()
+    let line1 = "native: ${native_out}\n"
+    let line2 = "json:   ${json_out}\n"
+    let line3 = "bounded_budget_enforced: ${bounded_ok}\n"
+    let _: Result<(), std.sys.IoError> = try {
+        std.sys.Stdio.write_out(std.bytes.of_str(line1).view_of())?
+        std.sys.Stdio.write_out(std.bytes.of_str(line2).view_of())?
+        std.sys.Stdio.write_out(std.bytes.of_str(line3).view_of())?
+        .Ok(())
+    } catch {
+        e => .Err(e),
+    }
+    if bounded_ok { 0u8 } else { 1u8 }
+}

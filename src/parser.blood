@@ -1,0 +1,1556 @@
+/// Recursive-descent HCL2 parser for structural bodies, expressions (with exact operator
+/// precedence), string/heredoc templates, control directives, and duplicate attribute checks.
+namespace hcl
+
+/// Configuration options for parsing HCL2 documents, expressions, and templates.
+@derive(Copy, Eq)
+pub struct ParseOptions {
+    pub max_depth: u64 = 64
+}
+
+/// Default parse options (`max_depth: 64`).
+pub fn ParseOptions.standard() -> ParseOptions {
+    ParseOptions {}
+}
+
+/// Internal parser state over a lexed token stream and comment table.
+priv struct Parser {
+    priv tokens: Vec<Token>
+    priv comments: Vec<Comment>
+    priv pos: u64
+    priv comment_idx: u64
+    priv depth: u64
+    priv max_depth: u64
+    priv allow_newlines: bool
+}
+
+/// Sentinel describing what terminates a `parse_template_parts` call.
+@derive(Copy, Eq)
+priv enum TemplateStop {
+    Quote
+    Heredoc
+    Eof
+    IfThen
+    IfElse
+    ForBody
+}
+
+/// Result returned when `parse_template_parts` stops at a directive (`else`, `endif`, `endfor`).
+@derive(Copy, Eq)
+priv enum TemplateStopHit {
+    Delimiter
+    Else
+    EndIf
+    EndFor
+}
+
+/// Return a view of the current token.
+priv fn peek(p: Parser) -> Token {
+    if p.pos < p.tokens.len() {
+        p.tokens[p.pos].clone()
+    } else {
+        p.tokens[p.tokens.len() - 1u64].clone()
+    }
+}
+
+/// Peek the token `ahead` slots past `p.pos`.
+priv fn peek_at(p: Parser, ahead: u64) -> Token {
+    let idx = p.pos + ahead
+    if idx < p.tokens.len() {
+        p.tokens[idx].clone()
+    } else {
+        p.tokens[p.tokens.len() - 1u64].clone()
+    }
+}
+
+/// Consume and return the current token.
+priv fn bump(mut p: Parser) -> Token {
+    let tok = peek(p)
+    if p.pos + 1u64 < p.tokens.len() {
+        p.pos += 1u64
+    }
+    tok
+}
+
+/// Skip zero or more `Newline` tokens.
+priv fn skip_newlines(mut p: Parser) {
+    while peek(p).kind is .Newline {
+        let _ = bump(mut p)
+    }
+}
+
+/// Skip `Newline` tokens only when `p.allow_newlines` is true.
+priv fn skip_optional_newlines(mut p: Parser) {
+    if p.allow_newlines {
+        skip_newlines(mut p)
+    }
+}
+
+/// Peek the next non-newline token starting at `p.pos + start_ahead`, returning `(token, next_ahead)`.
+priv fn peek_non_nl(p: Parser, start_ahead: u64) -> (Token, u64) {
+    let idx = start_ahead
+    while p.pos + idx < p.tokens.len() {
+        let tok = peek_at(p, idx)
+        if tok.kind is .Newline {
+            idx += 1u64
+        } else {
+            return (tok, idx)
+        }
+    }
+    (peek_at(p, idx), idx)
+}
+
+/// Check if token `tok` is `Ident(expected)`.
+priv fn is_ident_word(tok: Token, expected: str) -> bool {
+    if tok.kind is .Ident(name) {
+        name == expected
+    } else {
+        false
+    }
+}
+
+/// Collect comments ending at or before `before_offset` from `p.comments`.
+priv fn take_comments_before(mut p: Parser, before_offset: u64) -> Vec<Comment> {
+    let out: Vec<Comment> = []
+    while p.comment_idx < p.comments.len() {
+        if p.comments[p.comment_idx].span.end.offset <= before_offset {
+            out.push(p.comments[p.comment_idx].clone())
+            p.comment_idx += 1u64
+        } else {
+            break
+        }
+    }
+    out
+}
+
+/// Skip comments starting before `before_offset` (inline/expression comments already in `p.comments`).
+priv fn skip_comments_before(mut p: Parser, before_offset: u64) {
+    while p.comment_idx < p.comments.len() {
+        if p.comments[p.comment_idx].span.start.offset < before_offset {
+            p.comment_idx += 1u64
+        } else {
+            break
+        }
+    }
+}
+
+/// Capture an inline trailing comment on `line` appearing before `before_offset`, advancing
+/// `p.comment_idx` past any remaining comments before `before_offset`.
+priv fn take_inline_comment(mut p: Parser, line: u64, before_offset: u64) -> Option<Comment> {
+    let found: Option<Comment> = .None
+    while p.comment_idx < p.comments.len() {
+        if p.comments[p.comment_idx].span.start.offset < before_offset {
+            if p.comments[p.comment_idx].span.start.line == line && found is .None {
+                found = .Some(p.comments[p.comment_idx].clone())
+            }
+            p.comment_idx += 1u64
+        } else {
+            break
+        }
+    }
+    found
+}
+
+/// Return all comments whose spans fall within `[start_off, end_off]`.
+priv fn comments_in_range(comments: Vec<Comment>, start_off: u64, end_off: u64) -> Vec<Comment> {
+    let out: Vec<Comment> = []
+    for c in comments {
+        if c.span.start.offset >= start_off && c.span.end.offset <= end_off {
+            out.push(c.clone())
+        }
+    }
+    out
+}
+
+/// Enter a recursive parser construct, enforcing `p.max_depth`.
+priv fn enter_depth(mut p: Parser, span: Span) fails { ParseError } {
+    if p.depth >= p.max_depth {
+        fail ParseError.new(.DepthExceeded, "maximum expression/block nesting depth exceeded", span)
+    }
+    p.depth += 1u64
+}
+
+/// Leave a recursive parser construct.
+priv fn leave_depth(mut p: Parser) {
+    if p.depth > 0u64 {
+        p.depth -= 1u64
+    }
+}
+
+/// Parse an HCL2 structural `Body`.
+priv fn parse_body(mut p: Parser, stop_at_rbrace: bool, open_offset: u64) -> Body fails { ParseError } {
+    let body_start = peek(p).span.start
+    let items: Vec<BodyItem> = []
+    let seen_attrs: Set<str> = Set.new<str>()
+
+    loop {
+        skip_newlines(mut p)
+        let cur = peek(p)
+        if cur.kind is .Eof {
+            if stop_at_rbrace {
+                fail ParseError.new(.UnexpectedEof, "unexpected end of file; expected '}' to close block", cur.span)
+            }
+            break
+        }
+        if cur.kind is .RBrace {
+            if stop_at_rbrace {
+                break
+            }
+            fail ParseError.new(.UnexpectedToken, "unexpected '}' outside block", cur.span)
+        }
+
+        let leading = take_comments_before(mut p, cur.span.start.offset)
+        let name_tok = bump(mut p)
+        let .Ident(name) = name_tok.kind else {
+            fail ParseError.new(.UnexpectedToken, "expected attribute or block identifier", name_tok.span)
+        }
+
+        if peek(p).kind is .Eq {
+            // Attribute definition: `ident = expr`
+            if seen_attrs.contains(name) {
+                fail ParseError.new(.DuplicateAttribute, "duplicate attribute '${name}' in body", name_tok.span)
+            }
+            let _ = seen_attrs.insert(name.clone())
+            let _ = bump(mut p)
+            let saved_nl = p.allow_newlines
+            p.allow_newlines = false
+            let expr = parse_expr_root(mut p)?
+            p.allow_newlines = saved_nl
+            let expr_end = expr.span().end
+            let after = peek(p)
+            let after_off = after.span.start.offset
+            let inline_comment = take_inline_comment(mut p, expr_end.line, after_off)
+            if after.kind is .Newline {
+                let _ = bump(mut p)
+            } else if after.kind is .Eof {
+                ()
+            } else if stop_at_rbrace && after.kind is .RBrace {
+                ()
+            } else {
+                fail ParseError.new(.UnexpectedToken, "expected newline after attribute value", after.span)
+            }
+            items.push(.Attribute(Attribute {
+                name,
+                expr,
+                leading_comments: move leading,
+                inline_comment: move inline_comment,
+                span: Span.new(name_tok.span.start, expr_end),
+            }))
+        } else {
+            // Block definition: `type label* { body }`
+            let blk = parse_block(mut p, name, name_tok.span, move leading)?
+            let after = peek(p)
+            skip_comments_before(mut p, after.span.start.offset)
+            if after.kind is .Newline {
+                let _ = bump(mut p)
+            } else if after.kind is .Eof {
+                ()
+            } else if stop_at_rbrace && after.kind is .RBrace {
+                ()
+            } else {
+                fail ParseError.new(.UnexpectedToken, "expected newline after block closing '}'", after.span)
+            }
+            items.push(.Block(move blk))
+        }
+    }
+
+    let end_tok = peek(p)
+    let trailing = take_comments_before(mut p, end_tok.span.start.offset)
+    let body_comments = comments_in_range(p.comments, open_offset, end_tok.span.start.offset)
+    Body {
+        items: move items,
+        comments: move body_comments,
+        trailing_comments: move trailing,
+        span: Span.new(body_start, end_tok.span.start),
+    }
+}
+
+/// Parse one block label (`"quoted"` or bare `ident`).
+priv fn parse_block_label(mut p: Parser) -> BlockLabel fails { ParseError } {
+    let tok = bump(mut p)
+    match tok.kind {
+        .Ident(name) => BlockLabel { value: name, kind: .Ident, span: tok.span },
+        .OQuote => {
+            let start = tok.span.start
+            let value: str = ""
+            let next = peek(p)
+            match next.kind {
+                .CQuote => {
+                    let close = bump(mut p)
+                    BlockLabel { value, kind: .Quoted, span: Span.new(start, close.span.end) }
+                },
+                .TemplateLit(s) => {
+                    let _ = bump(mut p)
+                    let close = bump(mut p)
+                    if !(close.kind is .CQuote) {
+                        fail ParseError.new(.InvalidSyntax, "block labels cannot contain template interpolations or directives", close.span)
+                    }
+                    BlockLabel { value: s, kind: .Quoted, span: Span.new(start, close.span.end) }
+                },
+                _ => fail ParseError.new(.InvalidSyntax, "block labels cannot contain template interpolations or directives", next.span),
+            }
+        },
+        _ => fail ParseError.new(.UnexpectedToken, "expected block label or '{'", tok.span),
+    }
+}
+
+/// Parse a block after its `block_type` identifier has been consumed.
+priv fn parse_block(mut p: Parser, block_type: str, type_span: Span, move leading: Vec<Comment>) -> Block fails { ParseError } {
+    enter_depth(mut p, type_span)?
+    let labels: Vec<BlockLabel> = []
+    while !(peek(p).kind is .LBrace) {
+        let cur = peek(p)
+        if cur.kind is .Newline || cur.kind is .Eof {
+            leave_depth(mut p)
+            fail ParseError.new(.UnexpectedToken, "expected '{' to open block '${block_type}'", cur.span)
+        }
+        labels.push(parse_block_label(mut p)?)
+    }
+    let lbrace = bump(mut p)
+    skip_comments_before(mut p, lbrace.span.end.offset)
+
+    let body: Body = if peek(p).kind is .RBrace {
+        // Empty block `block {}`
+        let end_p = peek(p).span.start
+        Body {
+            items: [],
+            comments: [],
+            trailing_comments: [],
+            span: Span.new(lbrace.span.end, end_p),
+        }
+    } else if peek(p).kind is .Newline {
+        // Standard multi-line block
+        let nl = bump(mut p)
+        skip_comments_before(mut p, nl.span.start.offset)
+        parse_body(mut p, true, lbrace.span.end.offset)?
+    } else {
+        // One-line block: `block "label" { a = 1 }` (single attribute allowed on the same line)
+        let attr_tok = bump(mut p)
+        let .Ident(attr_name) = attr_tok.kind else {
+            leave_depth(mut p)
+            fail ParseError.new(.UnexpectedToken, "one-line block may only contain a single attribute definition", attr_tok.span)
+        }
+        let eq_tok = bump(mut p)
+        if !(eq_tok.kind is .Eq) {
+            leave_depth(mut p)
+            fail ParseError.new(.UnexpectedToken, "expected '=' in one-line block attribute (nested blocks require a newline after '{')", eq_tok.span)
+        }
+        let saved_nl = p.allow_newlines
+        p.allow_newlines = false
+        let expr = parse_expr_root(mut p)?
+        p.allow_newlines = saved_nl
+        let expr_end = expr.span().end
+        let after = peek(p)
+        if !(after.kind is .RBrace) {
+            leave_depth(mut p)
+            fail ParseError.new(.UnexpectedToken, "expected '}' after single attribute in one-line block", after.span)
+        }
+        let attr = Attribute {
+            name: attr_name,
+            expr,
+            leading_comments: [],
+            span: Span.new(attr_tok.span.start, expr_end),
+        }
+        Body {
+            items: [.Attribute(move attr)],
+            comments: comments_in_range(p.comments, lbrace.span.end.offset, after.span.start.offset),
+            trailing_comments: [],
+            span: Span.new(lbrace.span.end, after.span.start),
+        }
+    }
+
+    let rbrace = bump(mut p)
+    if !(rbrace.kind is .RBrace) {
+        leave_depth(mut p)
+        fail ParseError.new(.UnexpectedToken, "expected '}' to close block '${block_type}'", rbrace.span)
+    }
+    leave_depth(mut p)
+    Block {
+        block_type: block_type.clone(),
+        labels: move labels,
+        body: move body,
+        leading_comments: move leading,
+        span: Span.new(type_span.start, rbrace.span.end),
+    }
+}
+
+/// Entry point for expression parsing (ternary conditional at lowest precedence).
+priv fn parse_expr_root(mut p: Parser) -> Expr fails { ParseError } {
+    let start_span = peek(p).span
+    enter_depth(mut p, start_span)?
+    let res = parse_conditional(mut p)?
+    leave_depth(mut p)
+    res
+}
+
+/// Precedence 1: `cond ? then_expr : else_expr` (right-associative).
+priv fn parse_conditional(mut p: Parser) -> Expr fails { ParseError } {
+    let cond = parse_or(mut p)?
+    skip_optional_newlines(mut p)
+    if peek(p).kind is .Question {
+        let _ = bump(mut p)
+        skip_newlines(mut p)
+        let then_expr = parse_expr_root(mut p)?
+        skip_newlines(mut p)
+        let colon = bump(mut p)
+        if !(colon.kind is .Colon) {
+            fail ParseError.new(.UnexpectedToken, "expected ':' in conditional expression", colon.span)
+        }
+        skip_newlines(mut p)
+        let else_expr = parse_expr_root(mut p)?
+        let span = Span.merge(cond.span(), else_expr.span())
+        return .Conditional { cond, then_expr, else_expr, span }
+    }
+    cond
+}
+
+/// Precedence 2: `||` (left-associative).
+priv fn parse_or(mut p: Parser) -> Expr fails { ParseError } {
+    let left = parse_and(mut p)?
+    loop {
+        skip_optional_newlines(mut p)
+        if peek(p).kind is .OrOr {
+            let _ = bump(mut p)
+            skip_optional_newlines(mut p)
+            let right = parse_and(mut p)?
+            let span = Span.merge(left.span(), right.span())
+            left = .Binary { op: .Or, left, right, span }
+        } else {
+            break
+        }
+    }
+    left
+}
+
+/// Precedence 3: `&&` (left-associative).
+priv fn parse_and(mut p: Parser) -> Expr fails { ParseError } {
+    let left = parse_equality(mut p)?
+    loop {
+        skip_optional_newlines(mut p)
+        if peek(p).kind is .AndAnd {
+            let _ = bump(mut p)
+            skip_optional_newlines(mut p)
+            let right = parse_equality(mut p)?
+            let span = Span.merge(left.span(), right.span())
+            left = .Binary { op: .And, left, right, span }
+        } else {
+            break
+        }
+    }
+    left
+}
+
+/// Precedence 4: `==`, `!=` (left-associative).
+priv fn parse_equality(mut p: Parser) -> Expr fails { ParseError } {
+    let left = parse_relational(mut p)?
+    loop {
+        skip_optional_newlines(mut p)
+        let cur = peek(p)
+        let op_opt: Option<BinaryOp> = match cur.kind {
+            .EqEq => .Some(.Eq),
+            .BangEq => .Some(.Ne),
+            _ => .None,
+        }
+        let .Some(op) = op_opt else { break }
+        let _ = bump(mut p)
+        skip_optional_newlines(mut p)
+        let right = parse_relational(mut p)?
+        let span = Span.merge(left.span(), right.span())
+        left = .Binary { op, left, right, span }
+    }
+    left
+}
+
+/// Precedence 5: `<`, `<=`, `>`, `>=` (left-associative).
+priv fn parse_relational(mut p: Parser) -> Expr fails { ParseError } {
+    let left = parse_additive(mut p)?
+    loop {
+        skip_optional_newlines(mut p)
+        let cur = peek(p)
+        let op_opt: Option<BinaryOp> = match cur.kind {
+            .Lt => .Some(.Lt),
+            .LtEq => .Some(.Le),
+            .Gt => .Some(.Gt),
+            .GtEq => .Some(.Ge),
+            _ => .None,
+        }
+        let .Some(op) = op_opt else { break }
+        let _ = bump(mut p)
+        skip_optional_newlines(mut p)
+        let right = parse_additive(mut p)?
+        let span = Span.merge(left.span(), right.span())
+        left = .Binary { op, left, right, span }
+    }
+    left
+}
+
+/// Precedence 6: `+`, `-` (left-associative).
+priv fn parse_additive(mut p: Parser) -> Expr fails { ParseError } {
+    let left = parse_multiplicative(mut p)?
+    loop {
+        skip_optional_newlines(mut p)
+        let cur = peek(p)
+        let op_opt: Option<BinaryOp> = match cur.kind {
+            .Plus => .Some(.Add),
+            .Minus => .Some(.Sub),
+            _ => .None,
+        }
+        let .Some(op) = op_opt else { break }
+        let _ = bump(mut p)
+        skip_optional_newlines(mut p)
+        let right = parse_multiplicative(mut p)?
+        let span = Span.merge(left.span(), right.span())
+        left = .Binary { op, left, right, span }
+    }
+    left
+}
+
+/// Precedence 7: `*`, `/`, `%` (left-associative).
+priv fn parse_multiplicative(mut p: Parser) -> Expr fails { ParseError } {
+    let left = parse_unary(mut p)?
+    loop {
+        skip_optional_newlines(mut p)
+        let cur = peek(p)
+        let op_opt: Option<BinaryOp> = match cur.kind {
+            .Star => .Some(.Mul),
+            .Slash => .Some(.Div),
+            .Percent => .Some(.Mod),
+            _ => .None,
+        }
+        let .Some(op) = op_opt else { break }
+        let _ = bump(mut p)
+        skip_optional_newlines(mut p)
+        let right = parse_unary(mut p)?
+        let span = Span.merge(left.span(), right.span())
+        left = .Binary { op, left, right, span }
+    }
+    left
+}
+
+/// Precedence 8: unary `-`, `!` (right-associative prefix).
+priv fn parse_unary(mut p: Parser) -> Expr fails { ParseError } {
+    let cur = peek(p)
+    if cur.kind is .Minus {
+        let _ = bump(mut p)
+        enter_depth(mut p, cur.span)?
+        let operand = parse_unary(mut p)?
+        leave_depth(mut p)
+        let span = Span.new(cur.span.start, operand.span().end)
+        return .Unary { op: .Neg, operand, span }
+    }
+    if cur.kind is .Bang {
+        let _ = bump(mut p)
+        enter_depth(mut p, cur.span)?
+        let operand = parse_unary(mut p)?
+        leave_depth(mut p)
+        let span = Span.new(cur.span.start, operand.span().end)
+        return .Unary { op: .Not, operand, span }
+    }
+    parse_postfix(mut p)?
+}
+
+/// Parse one or more dot-separated legacy integer indices from a `NumberLit` token (e.g. `0` or `0.1`).
+priv fn parse_legacy_indices(raw: str, span: Span) -> Vec<u64> fails { ParseError } {
+    let parts = raw.split(".")
+    let out: Vec<u64> = []
+    for seg in parts {
+        if seg.is_empty() {
+            fail ParseError.new(.InvalidSyntax, "invalid legacy attribute index '.${raw}'", span)
+        }
+        let idx: u64 = try {
+            std.num.parse_u64(seg)?
+        } catch {
+            std.Malformed {} | std.Overflow {} => fail ParseError.new(.InvalidSyntax, "invalid legacy attribute index '.${raw}'", span),
+        }
+        out.push(idx)
+    }
+    out
+}
+
+/// Check if the current tokens start a full splat `[*]` (allowing optional newlines inside brackets).
+priv fn is_full_splat_ahead(p: Parser) -> bool {
+    if !(peek(p).kind is .LBracket) {
+        return false
+    }
+    let (tok1, idx1) = peek_non_nl(p, 1u64)
+    if !(tok1.kind is .Star) {
+        return false
+    }
+    let (tok2, _) = peek_non_nl(p, idx1 + 1u64)
+    tok2.kind is .RBracket
+}
+
+/// Collect splat traversal steps following `.*` (`allow_index == false`) or `[*]` (`allow_index == true`).
+priv fn parse_splat_steps(mut p: Parser, allow_index: bool) -> (Vec<SplatStep>, Option<Pos>) fails { ParseError } {
+    let steps: Vec<SplatStep> = []
+    let last_end: Option<Pos> = .None
+    loop {
+        if peek(p).kind is .Dot {
+            // Stop before a chained `.*` so it becomes a nested outer splat.
+            if peek_at(p, 1u64).kind is .Star {
+                break
+            }
+            let dot = bump(mut p)
+            let next = bump(mut p)
+            match next.kind {
+                .Ident(name) => {
+                    steps.push(.Attr { name, span: Span.new(dot.span.start, next.span.end) })
+                    last_end = .Some(next.span.end)
+                },
+                .NumberLit(raw) => {
+                    let idxs = parse_legacy_indices(raw, next.span)?
+                    for idx in idxs {
+                        steps.push(.LegacyIndex { index: idx, span: Span.new(dot.span.start, next.span.end) })
+                    }
+                    last_end = .Some(next.span.end)
+                },
+                _ => fail ParseError.new(.UnexpectedToken, "expected attribute name or index after '.' in splat expression", next.span),
+            }
+        } else if allow_index && peek(p).kind is .LBracket {
+            // Stop before a chained `[*]` so it becomes a nested outer splat.
+            if is_full_splat_ahead(p) {
+                break
+            }
+            let lbr = bump(mut p)
+            let saved_nl = p.allow_newlines
+            p.allow_newlines = true
+            skip_newlines(mut p)
+            let key = parse_expr_root(mut p)?
+            skip_newlines(mut p)
+            p.allow_newlines = saved_nl
+            let rbr = bump(mut p)
+            if !(rbr.kind is .RBracket) {
+                fail ParseError.new(.UnexpectedToken, "expected ']' to close index in splat expression", rbr.span)
+            }
+            steps.push(.Index { key, span: Span.new(lbr.span.start, rbr.span.end) })
+            last_end = .Some(rbr.span.end)
+        } else {
+            break
+        }
+    }
+    (move steps, last_end)
+}
+
+/// Precedence 9: postfix `.attr`, `.0`, `.*`, `[idx]`, `[*]` (left-associative).
+priv fn parse_postfix(mut p: Parser) -> Expr fails { ParseError } {
+    let base = parse_primary(mut p)?
+    loop {
+        if peek(p).kind is .Dot {
+            let dot = bump(mut p)
+            let next = bump(mut p)
+            match next.kind {
+                .Star => {
+                    // Attribute-only splat `base.*.attr1.attr2` (does not consume `[idx]`).
+                    let (steps, steps_end) = parse_splat_steps(mut p, false)?
+                    let end = match steps_end {
+                        .Some(pos) => pos,
+                        .None => next.span.end,
+                    }
+                    let span = Span.new(base.span().start, end)
+                    base = .AttrSplat { base, steps: move steps, span }
+                },
+                .Ident(name) => {
+                    let span = Span.new(base.span().start, next.span.end)
+                    base = .AttrAccess { base, name, span }
+                },
+                .NumberLit(raw) => {
+                    let idxs = parse_legacy_indices(raw, next.span)?
+                    for idx in idxs {
+                        let span = Span.new(base.span().start, next.span.end)
+                        base = .LegacyIndex { base, index: idx, span }
+                    }
+                },
+                _ => fail ParseError.new(.UnexpectedToken, "expected attribute name, index, or '*' after '.'", Span.merge(dot.span, next.span)),
+            }
+        } else if peek(p).kind is .LBracket {
+            if is_full_splat_ahead(p) {
+                // Full splat `base[*].attr[0]...`
+                let _ = bump(mut p)
+                skip_newlines(mut p)
+                let _ = bump(mut p)
+                skip_newlines(mut p)
+                let rbr = bump(mut p)
+                let (steps, steps_end) = parse_splat_steps(mut p, true)?
+                let end = match steps_end {
+                    .Some(pos) => pos,
+                    .None => rbr.span.end,
+                }
+                let span = Span.new(base.span().start, end)
+                base = .FullSplat { base, steps: move steps, span }
+            } else {
+                let _ = bump(mut p)
+                let saved_nl = p.allow_newlines
+                p.allow_newlines = true
+                skip_newlines(mut p)
+                let key = parse_expr_root(mut p)?
+                skip_newlines(mut p)
+                p.allow_newlines = saved_nl
+                let rbr = bump(mut p)
+                if !(rbr.kind is .RBracket) {
+                    fail ParseError.new(.UnexpectedToken, "expected ']' to close index expression", rbr.span)
+                }
+                let span = Span.new(base.span().start, rbr.span.end)
+                base = .Index { base, key, span }
+            }
+        } else {
+            break
+        }
+    }
+    base
+}
+
+/// Precedence 10: primary expressions.
+priv fn parse_primary(mut p: Parser) -> Expr fails { ParseError } {
+    let cur = peek(p)
+    match cur.kind {
+        .NumberLit(raw) => {
+            let tok = bump(mut p)
+            let val: f64 = try {
+                std.num.parse_f64(raw)?
+            } catch {
+                std.Malformed {} => fail ParseError.new(.InvalidNumber, "invalid numeric literal '${raw}'", tok.span),
+            }
+            if !std.f64.is_finite(val) {
+                fail ParseError.new(.InvalidNumber, "numeric literal '${raw}' overflows finite range", tok.span)
+            }
+            .Number { value: val, raw, span: tok.span }
+        },
+        .OQuote => parse_quoted_template(mut p)?,
+        .OHeredoc { .. } => parse_heredoc_template(mut p)?,
+        .LParen => {
+            let lp = bump(mut p)
+            let saved_nl = p.allow_newlines
+            p.allow_newlines = true
+            skip_newlines(mut p)
+            let inner = parse_expr_root(mut p)?
+            skip_newlines(mut p)
+            p.allow_newlines = saved_nl
+            let rp = bump(mut p)
+            if !(rp.kind is .RParen) {
+                fail ParseError.new(.UnexpectedToken, "expected ')' to close parenthesized expression", Span.merge(lp.span, rp.span))
+            }
+            inner
+        },
+        .LBracket => parse_bracket_expr(mut p)?,
+        .LBrace => parse_brace_expr(mut p)?,
+        .Ident(name) => {
+            let tok = bump(mut p)
+            if peek(p).kind is .LParen {
+                return parse_func_call(mut p, name, tok.span)?
+            }
+            if name == "null" {
+                .Null { span: tok.span }
+            } else if name == "true" {
+                .Bool { value: true, span: tok.span }
+            } else if name == "false" {
+                .Bool { value: false, span: tok.span }
+            } else {
+                .Var { name, span: tok.span }
+            }
+        },
+        .Eof => fail ParseError.new(.UnexpectedEof, "unexpected end of input while expecting an expression", cur.span),
+        _ => fail ParseError.new(.UnexpectedToken, "unexpected token while expecting an expression", cur.span),
+    }
+}
+
+/// Parse a function call `name(arg1, arg2, arg3...)`.
+priv fn parse_func_call(mut p: Parser, name: str, name_span: Span) -> Expr fails { ParseError } {
+    let _ = bump(mut p)
+    let saved_nl = p.allow_newlines
+    p.allow_newlines = true
+    let args: Vec<Expr> = []
+    let expand_final = false
+
+    skip_newlines(mut p)
+    if !(peek(p).kind is .RParen) {
+        loop {
+            skip_newlines(mut p)
+            if peek(p).kind is .RParen {
+                break
+            }
+            let arg = parse_expr_root(mut p)?
+            args.push(move arg)
+            skip_newlines(mut p)
+            if peek(p).kind is .Ellipsis {
+                let _ = bump(mut p)
+                expand_final = true
+                skip_newlines(mut p)
+                if peek(p).kind is .Comma {
+                    let _ = bump(mut p)
+                    skip_newlines(mut p)
+                }
+                if !(peek(p).kind is .RParen) {
+                    p.allow_newlines = saved_nl
+                    fail ParseError.new(.InvalidSyntax, "'...' expansion is only allowed on the final function argument", peek(p).span)
+                }
+                break
+            }
+            if peek(p).kind is .Comma {
+                let _ = bump(mut p)
+                skip_newlines(mut p)
+                if peek(p).kind is .RParen {
+                    break
+                }
+            } else {
+                break
+            }
+        }
+    }
+    p.allow_newlines = saved_nl
+    let rp = bump(mut p)
+    if !(rp.kind is .RParen) {
+        fail ParseError.new(.UnexpectedToken, "expected ')' or ',' in function call '${name}'", rp.span)
+    }
+    .FuncCall {
+        name: name.clone(),
+        args: move args,
+        expand_final,
+        span: Span.new(name_span.start, rp.span.end),
+    }
+}
+
+/// Return `true` when the next non-newline tokens start a `for` comprehension header
+/// (`for ident ,` or `for ident in`).
+priv fn is_for_header_ahead(p: Parser) -> bool {
+    let (tok0, i0) = peek_non_nl(p, 0u64)
+    if !is_ident_word(tok0, "for") {
+        return false
+    }
+    let (tok1, i1) = peek_non_nl(p, i0 + 1u64)
+    if !(tok1.kind is .Ident(_)) {
+        return false
+    }
+    let (tok2, _) = peek_non_nl(p, i1 + 1u64)
+    if tok2.kind is .Comma {
+        return true
+    }
+    is_ident_word(tok2, "in")
+}
+
+/// Parse the common `for [k,] v in coll :` header of a `for` expression.
+priv fn parse_for_header(mut p: Parser) -> (Option<str>, str, Expr) fails { ParseError } {
+    skip_newlines(mut p)
+    let for_tok = bump(mut p)
+    if !is_ident_word(for_tok, "for") {
+        fail ParseError.new(.UnexpectedToken, "expected 'for'", for_tok.span)
+    }
+    skip_newlines(mut p)
+    let first_tok = bump(mut p)
+    let .Ident(first_name) = first_tok.kind else {
+        fail ParseError.new(.UnexpectedToken, "expected loop variable identifier after 'for'", first_tok.span)
+    }
+    skip_newlines(mut p)
+    let key_var: Option<str> = .None
+    let val_var: str = first_name.clone()
+    if peek(p).kind is .Comma {
+        let _ = bump(mut p)
+        skip_newlines(mut p)
+        let second_tok = bump(mut p)
+        let .Ident(second_name) = second_tok.kind else {
+            fail ParseError.new(.UnexpectedToken, "expected value variable identifier after ',' in 'for' expression", second_tok.span)
+        }
+        key_var = .Some(first_name)
+        val_var = second_name
+        skip_newlines(mut p)
+    }
+    let in_tok = bump(mut p)
+    if !is_ident_word(in_tok, "in") {
+        fail ParseError.new(.UnexpectedToken, "expected 'in' in 'for' expression", in_tok.span)
+    }
+    skip_newlines(mut p)
+    let coll = parse_expr_root(mut p)?
+    skip_newlines(mut p)
+    let colon = bump(mut p)
+    if !(colon.kind is .Colon) {
+        fail ParseError.new(.UnexpectedToken, "expected ':' after collection in 'for' expression", colon.span)
+    }
+    skip_newlines(mut p)
+    (move key_var, move val_var, move coll)
+}
+
+/// Parse either a `TupleCons` (`[a, b]`) or a `ForTuple` (`[for k, v in coll : expr if cond]`).
+priv fn parse_bracket_expr(mut p: Parser) -> Expr fails { ParseError } {
+    let lb = bump(mut p)
+    let saved_nl = p.allow_newlines
+    p.allow_newlines = true
+    skip_newlines(mut p)
+
+    if is_for_header_ahead(p) {
+        let (key_var, val_var, coll) = parse_for_header(mut p)?
+        let val_expr = parse_expr_root(mut p)?
+        skip_newlines(mut p)
+        let cond: Option<Expr> = if is_ident_word(peek(p), "if") {
+            let _ = bump(mut p)
+            skip_newlines(mut p)
+            .Some(parse_expr_root(mut p)?)
+        } else {
+            .None
+        }
+        skip_newlines(mut p)
+        p.allow_newlines = saved_nl
+        let rb = bump(mut p)
+        if !(rb.kind is .RBracket) {
+            fail ParseError.new(.UnexpectedToken, "expected ']' to close 'for' tuple expression", rb.span)
+        }
+        return .ForTuple {
+            key_var: move key_var,
+            val_var,
+            coll,
+            val_expr,
+            cond: move cond,
+            span: Span.new(lb.span.start, rb.span.end),
+        }
+    }
+
+    let elems: Vec<Expr> = []
+    if !(peek(p).kind is .RBracket) {
+        loop {
+            skip_newlines(mut p)
+            if peek(p).kind is .RBracket {
+                break
+            }
+            let el = parse_expr_root(mut p)?
+            elems.push(move el)
+            skip_newlines(mut p)
+            if peek(p).kind is .Comma {
+                let _ = bump(mut p)
+                skip_newlines(mut p)
+                if peek(p).kind is .RBracket {
+                    break
+                }
+            } else {
+                break
+            }
+        }
+    }
+    p.allow_newlines = saved_nl
+    let rb = bump(mut p)
+    if !(rb.kind is .RBracket) {
+        fail ParseError.new(.UnexpectedToken, "expected ']' or ',' in tuple constructor", rb.span)
+    }
+    .TupleCons { elems: move elems, span: Span.new(lb.span.start, rb.span.end) }
+}
+
+/// Parse either an `ObjectCons` (`{ k = v }`) or a `ForObject` (`{for k, v in c : k => v... if cond}`).
+priv fn parse_brace_expr(mut p: Parser) -> Expr fails { ParseError } {
+    let lb = bump(mut p)
+    let saved_nl = p.allow_newlines
+    p.allow_newlines = true
+    skip_newlines(mut p)
+
+    if is_for_header_ahead(p) {
+        let (key_var, val_var, coll) = parse_for_header(mut p)?
+        let key_expr = parse_expr_root(mut p)?
+        skip_newlines(mut p)
+        let arrow = bump(mut p)
+        if !(arrow.kind is .FatArrow) {
+            p.allow_newlines = saved_nl
+            fail ParseError.new(.UnexpectedToken, "expected '=>' in 'for' object expression", arrow.span)
+        }
+        skip_newlines(mut p)
+        let val_expr = parse_expr_root(mut p)?
+        skip_newlines(mut p)
+        let group = if peek(p).kind is .Ellipsis {
+            let _ = bump(mut p)
+            skip_newlines(mut p)
+            true
+        } else {
+            false
+        }
+        let cond: Option<Expr> = if is_ident_word(peek(p), "if") {
+            let _ = bump(mut p)
+            skip_newlines(mut p)
+            .Some(parse_expr_root(mut p)?)
+        } else {
+            .None
+        }
+        skip_newlines(mut p)
+        p.allow_newlines = saved_nl
+        let rb = bump(mut p)
+        if !(rb.kind is .RBrace) {
+            fail ParseError.new(.UnexpectedToken, "expected '}' to close 'for' object expression", rb.span)
+        }
+        return .ForObject {
+            key_var: move key_var,
+            val_var,
+            coll,
+            key_expr,
+            val_expr,
+            group,
+            cond: move cond,
+            span: Span.new(lb.span.start, rb.span.end),
+        }
+    }
+
+    let items: Vec<ObjectItem> = []
+    loop {
+        skip_newlines(mut p)
+        if peek(p).kind is .RBrace {
+            break
+        }
+        let item_start = peek(p).span.start
+        // Parse object key: bare `ident` before `=`/`:` is literal string key; `(expr)` forces expression key.
+        let key: ObjectKey = if peek(p).kind is .Ident(_) && (peek_at(p, 1u64).kind is .Eq || peek_at(p, 1u64).kind is .Colon) {
+            let id_tok = bump(mut p)
+            let .Ident(kname) = id_tok.kind else {
+                p.allow_newlines = saved_nl
+                fail ParseError.new(.UnexpectedToken, "expected object key", id_tok.span)
+            }
+            .Ident { name: kname, span: id_tok.span }
+        } else {
+            let had_lparen = peek(p).kind is .LParen
+            p.allow_newlines = false
+            let kexpr = parse_expr_root(mut p)?
+            let kspan = kexpr.span()
+            .Expr { expr: kexpr, parens: had_lparen, span: kspan }
+        }
+
+        let sep = bump(mut p)
+        if !(sep.kind is .Eq || sep.kind is .Colon) {
+            p.allow_newlines = saved_nl
+            fail ParseError.new(.UnexpectedToken, "expected '=' or ':' after object key", sep.span)
+        }
+        p.allow_newlines = false
+        let val = parse_expr_root(mut p)?
+        let item_end = val.span().end
+        items.push(ObjectItem {
+            key: move key,
+            value: move val,
+            span: Span.new(item_start, item_end),
+        })
+
+        let next = peek(p)
+        if next.kind is .Comma {
+            let _ = bump(mut p)
+        } else if next.kind is .Newline {
+            let _ = bump(mut p)
+        } else if next.kind is .RBrace {
+            break
+        } else {
+            p.allow_newlines = saved_nl
+            fail ParseError.new(.UnexpectedToken, "expected ',', newline, or '}' after object item", next.span)
+        }
+    }
+
+    p.allow_newlines = saved_nl
+    let rb = bump(mut p)
+    if !(rb.kind is .RBrace) {
+        fail ParseError.new(.UnexpectedToken, "expected '}' to close object constructor", rb.span)
+    }
+    .ObjectCons { items: move items, span: Span.new(lb.span.start, rb.span.end) }
+}
+
+/// Find the token index of the matching `CHeredoc` for the `OHeredoc` just consumed at `start_idx`.
+priv fn find_heredoc_end(tokens: Vec<Token>, start_idx: u64) -> Option<u64> {
+    let nested_heredoc: u64 = 0u64
+    let i = start_idx
+    while i < tokens.len() {
+        match tokens[i].kind {
+            .OHeredoc { .. } => nested_heredoc += 1u64,
+            .CHeredoc => {
+                if nested_heredoc == 0u64 {
+                    return .Some(i)
+                }
+                nested_heredoc -= 1u64
+            },
+            _ => (),
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Return `true` if byte `b` is horizontal whitespace (`' '` or `'\t'`).
+priv fn is_horiz_ws(b: u8) -> bool {
+    b == ' ' || b == '\t'
+}
+
+/// Strip common leading horizontal whitespace from all `TemplateLit` tokens at depth 0 of an
+/// indented (`<<-`) heredoc in `tokens[start_idx..end_idx]`.
+priv fn strip_indented_heredoc_tokens(mut tokens: Vec<Token>, start_idx: u64, end_idx: u64) {
+    // Pass 1: compute minimum leading horizontal whitespace across all non-blank lines.
+    let min_indent: u64 = std.u64.MAX
+    let found_line = false
+    let seq_depth: u64 = 0u64
+    let at_line_start = true
+
+    let i = start_idx
+    while i < end_idx {
+        match tokens[i].kind {
+            .TemplateInterp { .. } | .TemplateControl { .. } => {
+                if seq_depth == 0u64 && at_line_start {
+                    min_indent = 0u64
+                    found_line = true
+                    at_line_start = false
+                }
+                seq_depth += 1u64
+            },
+            .TemplateSeqEnd { .. } => {
+                if seq_depth > 0u64 {
+                    seq_depth -= 1u64
+                }
+            },
+            .TemplateLit(s) => {
+                if seq_depth == 0u64 {
+                    let next_is_seq = i + 1u64 < end_idx && (tokens[i + 1u64].kind is .TemplateInterp { .. } || tokens[i + 1u64].kind is .TemplateControl { .. })
+                    let pos: u64 = 0u64
+                    while pos < s.len() {
+                        if at_line_start {
+                            let ws: u64 = 0u64
+                            while pos + ws < s.len() && is_horiz_ws(s.byte(pos + ws)) {
+                                ws += 1u64
+                            }
+                            let after = pos + ws
+                            if after < s.len() {
+                                if s.byte(after) == '\n' {
+                                    // Blank or whitespace-only line: ignore for min_indent.
+                                    pos = after + 1u64
+                                    at_line_start = true
+                                } else {
+                                    if ws < min_indent {
+                                        min_indent = ws
+                                    }
+                                    found_line = true
+                                    at_line_start = false
+                                    pos = after
+                                }
+                            } else {
+                                // Reached end of this literal token with only whitespace on this line.
+                                if next_is_seq {
+                                    if ws < min_indent {
+                                        min_indent = ws
+                                    }
+                                    found_line = true
+                                }
+                                at_line_start = false
+                                pos = after
+                            }
+                        } else {
+                            if s.byte(pos) == '\n' {
+                                at_line_start = true
+                            }
+                            pos += 1u64
+                        }
+                    }
+                }
+            },
+            _ => (),
+        }
+        i += 1u64
+    }
+
+    if !found_line || min_indent == 0u64 || min_indent == std.u64.MAX {
+        return
+    }
+
+    // Pass 2: remove up to `min_indent` leading horizontal whitespace bytes at each line start.
+    seq_depth = 0u64
+    at_line_start = true
+    i = start_idx
+    while i < end_idx {
+        match tokens[i].kind {
+            .TemplateInterp { .. } | .TemplateControl { .. } => {
+                if seq_depth == 0u64 {
+                    at_line_start = false
+                }
+                seq_depth += 1u64
+            },
+            .TemplateSeqEnd { .. } => {
+                if seq_depth > 0u64 {
+                    seq_depth -= 1u64
+                }
+            },
+            .TemplateLit(s) => {
+                if seq_depth == 0u64 {
+                    let out: str = ""
+                    let pos: u64 = 0u64
+                    while pos < s.len() {
+                        if at_line_start {
+                            let stripped: u64 = 0u64
+                            while pos < s.len() && stripped < min_indent && is_horiz_ws(s.byte(pos)) {
+                                pos += 1u64
+                                stripped += 1u64
+                            }
+                            at_line_start = false
+                            if pos < s.len() && s.byte(pos) == '\n' {
+                                out.push("\n")
+                                pos += 1u64
+                                at_line_start = true
+                            }
+                        } else {
+                            let seg_start = pos
+                            while pos < s.len() && s.byte(pos) != '\n' {
+                                pos += 1u64
+                            }
+                            if pos < s.len() {
+                                pos += 1u64
+                                at_line_start = true
+                            }
+                            let piece: view str = s[seg_start..pos]
+                            out.push(piece)
+                        }
+                    }
+                    let span = tokens[i].span
+                    tokens[i] = Token { kind: .TemplateLit(move out), span }
+                }
+            },
+            _ => (),
+        }
+        i += 1u64
+    }
+}
+
+/// Parse a double-quoted string or template (`"..."`).
+priv fn parse_quoted_template(mut p: Parser) -> Expr fails { ParseError } {
+    let oq = bump(mut p)
+    let (parts, _) = parse_template_parts(mut p, .Quote)?
+    let cq = bump(mut p)
+    if !(cq.kind is .CQuote) {
+        fail ParseError.new(.UnterminatedString, "expected closing '\"' for string literal", cq.span)
+    }
+    let span = Span.new(oq.span.start, cq.span.end)
+    if parts.is_empty() {
+        return .String { value: "", span }
+    }
+    if parts.len() == 1u64 {
+        if parts[0u64] is .Literal { value, .. } {
+            return .String { value: value.clone(), span }
+        }
+    }
+    .Template { parts: move parts, style: .Quoted, span }
+}
+
+/// Parse a heredoc template (`<<EOF ... EOF` or `<<-EOF ... EOF`).
+priv fn parse_heredoc_template(mut p: Parser) -> Expr fails { ParseError } {
+    let oh = bump(mut p)
+    let .OHeredoc { marker, indented } = oh.kind else {
+        fail ParseError.new(.InvalidSyntax, "expected heredoc opener", oh.span)
+    }
+    if indented {
+        if find_heredoc_end(p.tokens, p.pos) is .Some(end_idx) {
+            strip_indented_heredoc_tokens(mut p.tokens, p.pos, end_idx)
+        }
+    }
+    let (parts, _) = parse_template_parts(mut p, .Heredoc)?
+    let ch = bump(mut p)
+    if !(ch.kind is .CHeredoc) {
+        fail ParseError.new(.UnterminatedHeredoc, "expected closing heredoc marker '${marker}'", ch.span)
+    }
+    let style: HeredocStyle = if indented { .Indented } else { .Normal }
+    .Template {
+        parts: move parts,
+        style: .Heredoc { marker, style },
+        span: Span.new(oh.span.start, ch.span.end),
+    }
+}
+
+/// Peek the keyword identifier inside a `%{ ... }` directive without consuming it.
+priv fn peek_directive_keyword(p: Parser) -> Option<str> {
+    let (tok, _) = peek_non_nl(p, 1u64)
+    if tok.kind is .Ident(name) {
+        .Some(name)
+    } else {
+        .None
+    }
+}
+
+/// Consume a `TemplateSeqEnd` closing a `${...}` or `%{...}` sequence and return its `strip` flag.
+priv fn expect_template_seq_end(mut p: Parser) -> (bool, Pos) fails { ParseError } {
+    skip_newlines(mut p)
+    let tok = bump(mut p)
+    match tok.kind {
+        .TemplateSeqEnd { strip } => (strip, tok.span.end),
+        _ => fail ParseError.new(.InvalidTemplate, "expected '}' to close template interpolation or directive", tok.span),
+    }
+}
+
+/// Parse template parts until `stop` delimiter or matching control directive is reached.
+priv fn parse_template_parts(mut p: Parser, stop: TemplateStop) -> (Vec<TemplatePart>, TemplateStopHit) fails { ParseError } {
+    let parts: Vec<TemplatePart> = []
+    loop {
+        let cur = peek(p)
+        match cur.kind {
+            .CQuote => {
+                if stop == .Quote {
+                    return (move parts, .Delimiter)
+                }
+                fail ParseError.new(.InvalidTemplate, "unexpected end of string before closing template directive", cur.span)
+            },
+            .CHeredoc => {
+                if stop == .Heredoc {
+                    return (move parts, .Delimiter)
+                }
+                fail ParseError.new(.InvalidTemplate, "unexpected end of heredoc before closing template directive", cur.span)
+            },
+            .Eof => {
+                if stop == .Eof {
+                    return (move parts, .Delimiter)
+                }
+                fail ParseError.new(.InvalidTemplate, "unexpected end of input inside template", cur.span)
+            },
+            .TemplateLit(text) => {
+                let tok = bump(mut p)
+                if !text.is_empty() {
+                    parts.push(.Literal { value: text, span: tok.span })
+                }
+            },
+            .TemplateInterp { strip: strip_open } => {
+                let tok = bump(mut p)
+                let saved_nl = p.allow_newlines
+                p.allow_newlines = true
+                skip_newlines(mut p)
+                let expr = parse_expr_root(mut p)?
+                let (strip_close, end_pos) = expect_template_seq_end(mut p)?
+                p.allow_newlines = saved_nl
+                parts.push(.Interp {
+                    expr,
+                    strip_open,
+                    strip_close,
+                    span: Span.new(tok.span.start, end_pos),
+                })
+            },
+            .TemplateControl { strip: strip_open } => {
+                let .Some(kw) = peek_directive_keyword(p) else {
+                    fail ParseError.new(.InvalidTemplate, "expected template directive keyword ('if', 'else', 'endif', 'for', 'endfor')", cur.span)
+                }
+                if kw == "else" {
+                    if stop == .IfThen {
+                        return (move parts, .Else)
+                    }
+                    fail ParseError.new(.InvalidTemplate, "unexpected '%{else}' directive without matching '%{if}'", cur.span)
+                }
+                if kw == "endif" {
+                    if stop == .IfThen || stop == .IfElse {
+                        return (move parts, .EndIf)
+                    }
+                    fail ParseError.new(.InvalidTemplate, "unexpected '%{endif}' directive without matching '%{if}'", cur.span)
+                }
+                if kw == "endfor" {
+                    if stop == .ForBody {
+                        return (move parts, .EndFor)
+                    }
+                    fail ParseError.new(.InvalidTemplate, "unexpected '%{endfor}' directive without matching '%{for}'", cur.span)
+                }
+                if kw == "if" {
+                    let if_part = parse_template_if(mut p, strip_open)?
+                    parts.push(move if_part)
+                } else if kw == "for" {
+                    let for_part = parse_template_for(mut p, strip_open)?
+                    parts.push(move for_part)
+                } else {
+                    fail ParseError.new(.InvalidTemplate, "unknown template directive '${kw}'", cur.span)
+                }
+            },
+            _ => fail ParseError.new(.InvalidTemplate, "unexpected token inside template", cur.span),
+        }
+    }
+}
+
+/// Parse a `%{if cond}...[%{else}...]%{endif}` template directive.
+priv fn parse_template_if(mut p: Parser, strip_if_open: bool) -> TemplatePart fails { ParseError } {
+    let open_tok = bump(mut p)
+    enter_depth(mut p, open_tok.span)?
+    let saved_nl = p.allow_newlines
+    p.allow_newlines = true
+    skip_newlines(mut p)
+    // Consume `if`
+    let _ = bump(mut p)
+    skip_newlines(mut p)
+    let cond = parse_expr_root(mut p)?
+    let (strip_if_close, _) = expect_template_seq_end(mut p)?
+    p.allow_newlines = saved_nl
+
+    let (then_parts, hit) = parse_template_parts(mut p, .IfThen)?
+    let else_parts: Vec<TemplatePart> = []
+    let has_else = false
+    let strip_else_open = false
+    let strip_else_close = false
+
+    if hit == .Else {
+        has_else = true
+        let else_tok = bump(mut p)
+        if else_tok.kind is .TemplateControl { strip } {
+            strip_else_open = strip
+        }
+        p.allow_newlines = true
+        skip_newlines(mut p)
+        // Consume `else`
+        let _ = bump(mut p)
+        let (sc, _) = expect_template_seq_end(mut p)?
+        strip_else_close = sc
+        p.allow_newlines = saved_nl
+        let (ep, hit2) = parse_template_parts(mut p, .IfElse)?
+        if hit2 != .EndIf {
+            leave_depth(mut p)
+            fail ParseError.new(.InvalidTemplate, "expected '%{endif}' after '%{else}'", peek(p).span)
+        }
+        else_parts = move ep
+    } else if hit != .EndIf {
+        leave_depth(mut p)
+        fail ParseError.new(.InvalidTemplate, "expected '%{else}' or '%{endif}' to close '%{if}'", peek(p).span)
+    }
+
+    let endif_tok = bump(mut p)
+    let strip_endif_open = if endif_tok.kind is .TemplateControl { strip } { strip } else { false }
+    p.allow_newlines = true
+    skip_newlines(mut p)
+    // Consume `endif`
+    let _ = bump(mut p)
+    let (strip_endif_close, end_pos) = expect_template_seq_end(mut p)?
+    p.allow_newlines = saved_nl
+    leave_depth(mut p)
+
+    .If {
+        cond,
+        then_parts: move then_parts,
+        else_parts: move else_parts,
+        has_else,
+        strip_if_open,
+        strip_if_close,
+        strip_else_open,
+        strip_else_close,
+        strip_endif_open,
+        strip_endif_close,
+        span: Span.new(open_tok.span.start, end_pos),
+    }
+}
+
+/// Parse a `%{for [k,] v in coll}...%{endfor}` template directive.
+priv fn parse_template_for(mut p: Parser, strip_for_open: bool) -> TemplatePart fails { ParseError } {
+    let open_tok = bump(mut p)
+    enter_depth(mut p, open_tok.span)?
+    let saved_nl = p.allow_newlines
+    p.allow_newlines = true
+    skip_newlines(mut p)
+    // Consume `for`
+    let _ = bump(mut p)
+    skip_newlines(mut p)
+    let first_tok = bump(mut p)
+    let .Ident(first_name) = first_tok.kind else {
+        p.allow_newlines = saved_nl
+        leave_depth(mut p)
+        fail ParseError.new(.InvalidTemplate, "expected loop variable identifier after 'for'", first_tok.span)
+    }
+    skip_newlines(mut p)
+    let key_var: Option<str> = .None
+    let val_var: str = first_name.clone()
+    if peek(p).kind is .Comma {
+        let _ = bump(mut p)
+        skip_newlines(mut p)
+        let second_tok = bump(mut p)
+        let .Ident(second_name) = second_tok.kind else {
+            p.allow_newlines = saved_nl
+            leave_depth(mut p)
+            fail ParseError.new(.InvalidTemplate, "expected value variable identifier after ',' in '%{for}'", second_tok.span)
+        }
+        key_var = .Some(first_name)
+        val_var = second_name
+        skip_newlines(mut p)
+    }
+    let in_tok = bump(mut p)
+    if !is_ident_word(in_tok, "in") {
+        p.allow_newlines = saved_nl
+        leave_depth(mut p)
+        fail ParseError.new(.InvalidTemplate, "expected 'in' in '%{for}' directive", in_tok.span)
+    }
+    skip_newlines(mut p)
+    let coll = parse_expr_root(mut p)?
+    let (strip_for_close, _) = expect_template_seq_end(mut p)?
+    p.allow_newlines = saved_nl
+
+    let (body_parts, hit) = parse_template_parts(mut p, .ForBody)?
+    if hit != .EndFor {
+        leave_depth(mut p)
+        fail ParseError.new(.InvalidTemplate, "expected '%{endfor}' to close '%{for}'", peek(p).span)
+    }
+    let endfor_tok = bump(mut p)
+    let strip_endfor_open = if endfor_tok.kind is .TemplateControl { strip } { strip } else { false }
+    p.allow_newlines = true
+    skip_newlines(mut p)
+    // Consume `endfor`
+    let _ = bump(mut p)
+    let (strip_endfor_close, end_pos) = expect_template_seq_end(mut p)?
+    p.allow_newlines = saved_nl
+    leave_depth(mut p)
+
+    .For {
+        key_var: move key_var,
+        val_var,
+        coll,
+        body_parts: move body_parts,
+        strip_for_open,
+        strip_for_close,
+        strip_endfor_open,
+        strip_endfor_close,
+        span: Span.new(open_tok.span.start, end_pos),
+    }
+}
+
+/// Construct a fresh `Parser` from a `LexResult` and `ParseOptions`.
+priv fn make_parser(move lex: LexResult, opts: ParseOptions, allow_newlines: bool) -> Parser {
+    let lim = if opts.max_depth == 0u64 { 1u64 } else { opts.max_depth }
+    Parser {
+        tokens: move lex.tokens,
+        comments: move lex.comments,
+        pos: 0u64,
+        comment_idx: 0u64,
+        depth: 0u64,
+        max_depth: lim,
+        allow_newlines,
+    }
+}
+
+/// Parse an HCL2 document string into a `Body` using default options.
+pub fn parse(src: str) -> Body fails { ParseError } {
+    parse_with_options(src, ParseOptions.standard())?
+}
+
+/// Parse an HCL2 document string into a `Body` with explicit `ParseOptions`.
+pub fn parse_with_options(src: str, opts: ParseOptions) -> Body fails { ParseError } {
+    let lex = tokenize_with_depth(src, opts.max_depth)?
+    let p = make_parser(move lex, opts, false)
+    parse_body(mut p, false, 0u64)?
+}
+
+/// Parse a standalone HCL2 expression string using default options.
+pub fn parse_expr(src: str) -> Expr fails { ParseError } {
+    parse_expr_with_options(src, ParseOptions.standard())?
+}
+
+/// Parse a standalone HCL2 expression string with explicit `ParseOptions`.
+pub fn parse_expr_with_options(src: str, opts: ParseOptions) -> Expr fails { ParseError } {
+    let lex = tokenize_with_depth(src, opts.max_depth)?
+    let p = make_parser(move lex, opts, true)
+    skip_newlines(mut p)
+    let expr = parse_expr_root(mut p)?
+    skip_newlines(mut p)
+    let cur = peek(p)
+    if !(cur.kind is .Eof) {
+        fail ParseError.new(.UnexpectedToken, "unexpected trailing token after expression", cur.span)
+    }
+    expr
+}
+
+/// Parse a raw HCL2 template string (without outer quotes, e.g. from HCL2 JSON) using default options.
+pub fn parse_template(src: str) -> Expr fails { ParseError } {
+    parse_template_with_options(src, ParseOptions.standard())?
+}
+
+/// Parse a raw HCL2 template string with explicit `ParseOptions`.
+pub fn parse_template_with_options(src: str, opts: ParseOptions) -> Expr fails { ParseError } {
+    let lex = tokenize_template(src, opts.max_depth)?
+    let start_pos = lex.tokens[0u64].span.start
+    let p = make_parser(move lex, opts, false)
+    let (parts, _) = parse_template_parts(mut p, .Eof)?
+    let end_pos = peek(p).span.end
+    let span = Span.new(start_pos, end_pos)
+    if parts.is_empty() {
+        return .String { value: "", span }
+    }
+    if parts.len() == 1u64 {
+        if parts[0u64] is .Literal { value, .. } {
+            return .String { value: value.clone(), span }
+        }
+    }
+    .Template { parts: move parts, style: .Quoted, span }
+}

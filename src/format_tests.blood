@@ -1,0 +1,111 @@
+/// Unit and round-trip tests for the canonical HCL2 formatter (`src/format.blood`).
+namespace hcl
+
+test "format: aligns equals in contiguous attribute runs and resets across comments and blocks" {
+    let src = r#"a=1
+longer_name=2
+# comment breaks alignment run
+x=3
+yy=4
+resource "aws_instance" web {
+ami="ami-123"
+instance_type="t3.micro"
+empty {}
+}
+"#
+    let formatted = format(src) catch { _ => { assert false; "" } }
+    let expected = r#"a           = 1
+longer_name = 2
+# comment breaks alignment run
+x  = 3
+yy = 4
+
+resource "aws_instance" web {
+  ami           = "ami-123"
+  instance_type = "t3.micro"
+
+  empty {}
+}
+"#
+    assert formatted == expected
+    // Strict idempotency
+    let formatted2 = format(formatted) catch { _ => { assert false; "" } }
+    assert formatted2 == formatted
+}
+
+test "format: preserves operator precedence with minimal parentheses" {
+    let cases: Vec<(str, str)> = [
+        ("1 + 2 * 3", "1 + 2 * 3"),
+        ("(1 + 2) * 3", "(1 + 2) * 3"),
+        ("1 - 2 - 3", "1 - 2 - 3"),
+        ("1 - (2 - 3)", "1 - (2 - 3)"),
+        ("!(a && b)", "!(a && b)"),
+        ("-(-x)", "-(-x)"),
+        ("(a ? b : c).x", "(a ? b : c).x"),
+        ("a.*.b[0]", "a.*.b[0]"),
+        ("(a.*.b).c", "(a.*.b).c"),
+        ("a[*].b[0]", "a[*].b[0]"),
+    ]
+    for i in 0u64..cases.len() {
+        let parsed = parse_expr(cases[i].0) catch { _ => { assert false; Expr.Null { span: Span.zero() } } }
+        let out = format_expr(parsed)
+        assert out == cases[i].1
+    }
+}
+
+test "format: round-trips escaped template sequences, heredocs, and comments" {
+    let src = r#"# lead
+escaped = "$${not_interp} %%{not_dir} $$${nested} \"quote\"\nline2" # inline
+doc = <<-EOF
+  hello ${name}
+  %{if show~}
+  shown
+  %{endif~}
+  literal $${keep}
+EOF
+raw = <<RAW
+  indented_raw
+RAW
+# trailing
+"#
+    let fmt1 = format(src) catch { _ => { assert false; "" } }
+    let fmt2 = format(fmt1) catch { _ => { assert false; "" } }
+    assert fmt1 == fmt2
+
+    let ctx = EvalContext.new()
+        .with_var("name", .String("world"))
+        .with_var("show", .Bool(true))
+    let ev1 = eval_str(src, ctx) catch { _ => { assert false; EvaluatedBody { attributes: Map.new<str, Value>(), blocks: [] } } }
+    let ev2 = eval_str(fmt1, ctx) catch { _ => { assert false; EvaluatedBody { attributes: Map.new<str, Value>(), blocks: [] } } }
+    assert ev1 == ev2
+    let expected_escaped = std.text.concat(r#"${not_interp} %{not_dir} $${nested} "quote""#, "\nline2")
+    assert ev2.get_attr("escaped") == .Some(.String(move expected_escaped))
+}
+
+test "format: custom FormatOptions, objects, inline template objects, for expressions, and splats" {
+    let src = r#"cfg = {
+  short = 1
+  very_long_key = 2
+  (dyn_k) = 3
+}
+inline_tpl = "${{ a = 1, b = 2 }.a}"
+list_comp = [for k, v in xs : v if k > 0]
+obj_comp = {for x in xs : x.k => x.v... if x.ok}
+expanded = max(nums...)
+"#
+    let fmt_default = format(src) catch { _ => { assert false; "" } }
+    assert fmt_default.contains("  short         = 1\n")
+    assert fmt_default.contains("  very_long_key = 2\n")
+    assert fmt_default.contains("  (dyn_k)       = 3\n")
+    assert fmt_default.contains(r#"inline_tpl = "${{ a = 1, b = 2 }.a}""#)
+    assert fmt_default.contains("list_comp  = [for k, v in xs : v if k > 0]")
+    assert fmt_default.contains("obj_comp   = {for x in xs : x.k => x.v... if x.ok}")
+    assert fmt_default.contains("expanded   = max(nums...)")
+
+    let fmt_custom = format_with_options(src, FormatOptions { indent: 4u64, align_equals: false }) catch { _ => { assert false; "" } }
+    assert fmt_custom.contains("    short = 1\n")
+    assert fmt_custom.contains("    very_long_key = 2\n")
+    // Re-formatting with the same custom options is idempotent
+    let fmt_custom2 = format_with_options(fmt_custom, FormatOptions { indent: 4u64, align_equals: false }) catch { _ => { assert false; "" } }
+    assert fmt_custom2 == fmt_custom
+}

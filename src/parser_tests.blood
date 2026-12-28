@@ -1,0 +1,175 @@
+/// Unit and HCL2 spec tests for the recursive-descent parser (`src/parser.blood`).
+namespace hcl
+
+test "parser: body with attributes, nested blocks, labels, and comments" {
+    let src = r#"# top attribute comment
+name = "app" # inline note
+
+# block comment
+resource "aws_instance" web {
+  count = 2
+  empty {}
+  inline_block "lbl" { enabled = true }
+}
+# trailing comment
+"#
+    let body = parse(src) catch { _ => { assert false; Body.empty() } }
+    assert body.items.len() == 2u64
+    assert body.comments.len() == 4u64
+    assert body.trailing_comments.len() == 1u64
+    assert body.trailing_comments[0u64].text == "# trailing comment"
+
+    let .Some(attr) = body.get_attr("name") else { assert false; return }
+    assert attr.leading_comments.len() == 1u64
+    assert attr.leading_comments[0u64].text == "# top attribute comment"
+    assert attr.inline_comment is .Some(_)
+    if attr.inline_comment is .Some(ic) {
+        assert ic.text == "# inline note"
+    }
+
+    let resources = body.find_blocks("resource")
+    assert resources.len() == 1u64
+    assert resources[0u64].leading_comments.len() == 1u64
+    assert resources[0u64].leading_comments[0u64].text == "# block comment"
+    assert resources[0u64].labels.len() == 2u64
+    assert resources[0u64].labels[0u64].kind == .Quoted
+    assert resources[0u64].labels[0u64].value == "aws_instance"
+    assert resources[0u64].labels[1u64].kind == .Ident
+    assert resources[0u64].labels[1u64].value == "web"
+    assert resources[0u64].body.has_attr("count")
+    assert resources[0u64].body.find_blocks("empty").len() == 1u64
+    let ibs = resources[0u64].body.find_blocks("inline_block")
+    assert ibs.len() == 1u64
+    assert ibs[0u64].body.has_attr("enabled")
+}
+
+test "parser: operator precedence and associativity" {
+    // 1 + 2 * 3 => Binary(Add, 1, Binary(Mul, 2, 3))
+    let e1 = parse_expr("1 + 2 * 3") catch { _ => { assert false; Expr.Null { span: Span.zero() } } }
+    assert e1 is .Binary { op: .Add, right: .Binary { op: .Mul, .. }, .. }
+
+    // 1 - 2 - 3 => Binary(Sub, Binary(Sub, 1, 2), 3)
+    let e2 = parse_expr("1 - 2 - 3") catch { _ => { assert false; Expr.Null { span: Span.zero() } } }
+    assert e2 is .Binary { op: .Sub, left: .Binary { op: .Sub, .. }, .. }
+
+    // a || b && c => Binary(Or, a, Binary(And, b, c))
+    let e3 = parse_expr("a || b && c") catch { _ => { assert false; Expr.Null { span: Span.zero() } } }
+    assert e3 is .Binary { op: .Or, right: .Binary { op: .And, .. }, .. }
+
+    // a ? b : c ? d : e => Conditional(a, b, Conditional(c, d, e))
+    let e4 = parse_expr("a ? b : c ? d : e") catch { _ => { assert false; Expr.Null { span: Span.zero() } } }
+    assert e4 is .Conditional { else_expr: .Conditional { .. }, .. }
+
+    // -a + b => Binary(Add, Unary(Neg, a), b)
+    let e5 = parse_expr("-a + b") catch { _ => { assert false; Expr.Null { span: Span.zero() } } }
+    assert e5 is .Binary { op: .Add, left: .Unary { op: .Neg, .. }, .. }
+}
+
+test "parser: splat distinction between .* and [*] plus legacy indices" {
+    // AttrSplat stops before `[0]`: `a.*.b[0]` => Index(AttrSplat(a, [.Attr("b")]), 0)
+    let e1 = parse_expr("a.*.b[0]") catch { _ => { assert false; Expr.Null { span: Span.zero() } } }
+    assert e1 is .Index { base: .AttrSplat { .. }, .. }
+
+    // FullSplat absorbs `[0]`: `a[*].b[0]` => FullSplat(a, [.Attr("b"), .Index(0)])
+    let e2 = parse_expr("a[*].b[0]") catch { _ => { assert false; Expr.Null { span: Span.zero() } } }
+    match e2 {
+        .FullSplat { steps, .. } => {
+            assert steps.len() == 2u64
+            assert steps[0u64] is .Attr { name: "b", .. }
+            assert steps[1u64] is .Index { .. }
+        },
+        _ => assert false,
+    }
+
+    // Legacy chained numeric indices: `a.0.1.2`
+    let e3 = parse_expr("a.0.1.2") catch { _ => { assert false; Expr.Null { span: Span.zero() } } }
+    assert e3 is .LegacyIndex { index: 2u64, base: .LegacyIndex { index: 1u64, base: .LegacyIndex { index: 0u64, .. }, .. }, .. }
+
+    // Chained full splats: `a[*].b[*].c`
+    let e4 = parse_expr("a[*].b[*].c") catch { _ => { assert false; Expr.Null { span: Span.zero() } } }
+    assert e4 is .FullSplat { base: .FullSplat { .. }, .. }
+}
+
+test "parser: object keys, for expressions, and var named for" {
+    let e1 = parse_expr("{ a = 1, (b) = 2, \"c\": 3, for = 4 }") catch { _ => { assert false; Expr.Null { span: Span.zero() } } }
+    match e1 {
+        .ObjectCons { items, .. } => {
+            assert items.len() == 4u64
+            assert items[0u64].key is .Ident { name: "a", .. }
+            assert items[1u64].key is .Expr { parens: true, .. }
+            assert items[2u64].key is .Expr { parens: false, .. }
+            assert items[3u64].key is .Ident { name: "for", .. }
+        },
+        _ => assert false,
+    }
+
+    let e2 = parse_expr("[for]") catch { _ => { assert false; Expr.Null { span: Span.zero() } } }
+    assert e2 is .TupleCons { .. }
+
+    let e3 = parse_expr("[for k, v in xs : v if k > 0]") catch { _ => { assert false; Expr.Null { span: Span.zero() } } }
+    assert e3 is .ForTuple { key_var: .Some("k"), val_var: "v", cond: .Some(_), .. }
+
+    let e4 = parse_expr("{for x in xs : x.k => x.v... if x.ok}") catch { _ => { assert false; Expr.Null { span: Span.zero() } } }
+    assert e4 is .ForObject { group: true, cond: .Some(_), .. }
+}
+
+test "parser: indented heredoc common whitespace stripping" {
+    let src = "x = <<-EOF\n    line1\n\n      line2\n    EOF\n"
+    let body = parse(src) catch { _ => { assert false; Body.empty() } }
+    let .Some(attr) = body.get_attr("x") else { assert false; return }
+    match attr.expr {
+        .Template { parts, style: .Heredoc { marker: "EOF", style: .Indented }, .. } => {
+            assert parts.len() == 1u64
+            assert parts[0u64] is .Literal { value: "line1\n\n  line2\n", .. }
+        },
+        _ => assert false,
+    }
+}
+
+test "parser: syntax errors, duplicate attributes, and depth limit" {
+    let dup: Result<Body, ParseError> = try { .Ok(parse("a = 1\na = 2\n")?) } catch { e => .Err(e) }
+    match dup {
+        .Err(e) => assert e.kind == .DuplicateAttribute,
+        .Ok(_) => assert false,
+    }
+
+    let bad_lbl: Result<Body, ParseError> = try { .Ok(parse(r#"resource "${x}" {}"#)?) } catch { e => .Err(e) }
+    match bad_lbl {
+        .Err(e) => assert e.kind == .InvalidSyntax,
+        .Ok(_) => assert false,
+    }
+
+    let bad_expand: Result<Expr, ParseError> = try { .Ok(parse_expr("f(a..., b)")?) } catch { e => .Err(e) }
+    match bad_expand {
+        .Err(e) => assert e.kind == .InvalidSyntax,
+        .Ok(_) => assert false,
+    }
+
+    let bad_else: Result<Expr, ParseError> = try { .Ok(parse_expr(r#""%{else}""#)?) } catch { e => .Err(e) }
+    match bad_else {
+        .Err(e) => assert e.kind == .InvalidTemplate,
+        .Ok(_) => assert false,
+    }
+
+    let bad_endfor: Result<Expr, ParseError> = try { .Ok(parse_expr(r#""%{if true}%{endfor}""#)?) } catch { e => .Err(e) }
+    match bad_endfor {
+        .Err(e) => assert e.kind == .InvalidTemplate,
+        .Ok(_) => assert false,
+    }
+
+    let bad_trailing: Result<Expr, ParseError> = try { .Ok(parse_expr("1 + 2 3")?) } catch { e => .Err(e) }
+    match bad_trailing {
+        .Err(e) => assert e.kind == .UnexpectedToken,
+        .Ok(_) => assert false,
+    }
+
+    let deep_res: Result<Expr, ParseError> = try {
+        .Ok(parse_expr_with_options("((((((1))))))", ParseOptions { max_depth: 4u64 })?)
+    } catch {
+        e => .Err(e),
+    }
+    match deep_res {
+        .Err(e) => assert e.kind == .DepthExceeded,
+        .Ok(_) => assert false,
+    }
+}

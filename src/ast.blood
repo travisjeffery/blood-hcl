@@ -1,0 +1,338 @@
+/// Abstract syntax tree (AST) definitions for HCL2 documents, blocks, attributes, expressions,
+/// templates, and tracked comments.
+namespace hcl
+
+/// Syntactic style of an HCL2 comment.
+@derive(Copy, Eq, Show)
+pub enum CommentKind {
+    /// Single-line `# ...` comment.
+    Hash
+    /// Single-line `// ...` comment.
+    Slash
+    /// Delimited `/* ... */` block comment.
+    Block
+}
+
+/// A comment tracked with its syntactic kind, raw text, and source span.
+@derive(Eq)
+pub struct Comment {
+    pub kind: CommentKind
+    pub text: str
+    pub span: Span
+}
+
+/// Syntactic form of a block label in native HCL2.
+@derive(Copy, Eq, Show)
+pub enum LabelKind {
+    /// Double-quoted label (`"aws_instance"`).
+    Quoted
+    /// Unquoted identifier label (`aws_instance`).
+    Ident
+}
+
+/// One label in an HCL2 block header (`resource "aws_instance" web { ... }`).
+@derive(Eq)
+pub struct BlockLabel {
+    pub value: str
+    pub kind: LabelKind
+    pub span: Span
+}
+
+/// Unary operator in an HCL2 expression.
+@derive(Copy, Eq, Show)
+pub enum UnaryOp {
+    Neg
+    Not
+}
+
+/// Binary operator in an HCL2 expression.
+@derive(Copy, Eq, Show)
+pub enum BinaryOp {
+    Or
+    And
+    Eq
+    Ne
+    Lt
+    Le
+    Gt
+    Ge
+    Add
+    Sub
+    Mul
+    Div
+    Mod
+}
+
+/// Heredoc indentation style.
+@derive(Copy, Eq, Show)
+pub enum HeredocStyle {
+    /// Standard `<<MARKER` heredoc.
+    Normal
+    /// Indented `<<-MARKER` heredoc with common leading whitespace stripping.
+    Indented
+}
+
+/// Outer literal delimiter style for an HCL2 template expression.
+@derive(Eq)
+pub enum TemplateStyle {
+    Quoted
+    Heredoc { marker: str, style: HeredocStyle }
+}
+
+/// One segment inside an HCL2 string or heredoc template.
+@derive(Eq)
+pub enum TemplatePart {
+    Literal { value: str, span: Span }
+    Interp {
+        expr: Expr
+        strip_open: bool
+        strip_close: bool
+        span: Span
+    }
+    If {
+        cond: Expr
+        then_parts: Vec<TemplatePart>
+        else_parts: Vec<TemplatePart>
+        has_else: bool
+        strip_if_open: bool
+        strip_if_close: bool
+        strip_else_open: bool
+        strip_else_close: bool
+        strip_endif_open: bool
+        strip_endif_close: bool
+        span: Span
+    }
+    For {
+        key_var: Option<str>
+        val_var: str
+        coll: Expr
+        body_parts: Vec<TemplatePart>
+        strip_for_open: bool
+        strip_for_close: bool
+        strip_endfor_open: bool
+        strip_endfor_close: bool
+        span: Span
+    }
+}
+
+/// One traversal step applied to each element of an HCL2 splat expression (`.*` or `[*]`).
+@derive(Eq)
+pub enum SplatStep {
+    Attr { name: str, span: Span }
+    LegacyIndex { index: u64, span: Span }
+    Index { key: Expr, span: Span }
+}
+
+/// Key in an HCL2 object constructor `{ k = v, "k2": v2, (expr) = v3 }`.
+@derive(Eq)
+pub enum ObjectKey {
+    /// Naked identifier key (`k = v`), which always evaluates to the literal string `"k"`.
+    Ident { name: str, span: Span }
+    /// Evaluated key expression (`"k2"`, `"${var.k}"`, or `(expr)`).
+    Expr { expr: Expr, parens: bool, span: Span }
+}
+
+/// One key-value entry in an HCL2 object constructor.
+@derive(Eq)
+pub struct ObjectItem {
+    pub key: ObjectKey
+    pub value: Expr
+    pub span: Span
+}
+
+/// Abstract syntax tree node for an HCL2 expression.
+@derive(Eq)
+pub enum Expr {
+    Null { span: Span }
+    Bool { value: bool, span: Span }
+    Number { value: f64, raw: str, span: Span }
+    String { value: str, span: Span }
+    Template { parts: Vec<TemplatePart>, style: TemplateStyle, span: Span }
+    Var { name: str, span: Span }
+    TupleCons { elems: Vec<Expr>, span: Span }
+    ObjectCons { items: Vec<ObjectItem>, span: Span }
+    Unary { op: UnaryOp, operand: Expr, span: Span }
+    Binary { op: BinaryOp, left: Expr, right: Expr, span: Span }
+    Conditional { cond: Expr, then_expr: Expr, else_expr: Expr, span: Span }
+    FuncCall { name: str, args: Vec<Expr>, expand_final: bool, span: Span }
+    AttrAccess { base: Expr, name: str, span: Span }
+    LegacyIndex { base: Expr, index: u64, span: Span }
+    Index { base: Expr, key: Expr, span: Span }
+    AttrSplat { base: Expr, steps: Vec<SplatStep>, span: Span }
+    FullSplat { base: Expr, steps: Vec<SplatStep>, span: Span }
+    ForTuple {
+        key_var: Option<str>
+        val_var: str
+        coll: Expr
+        val_expr: Expr
+        cond: Option<Expr>
+        span: Span
+    }
+    ForObject {
+        key_var: Option<str>
+        val_var: str
+        coll: Expr
+        key_expr: Expr
+        val_expr: Expr
+        group: bool
+        cond: Option<Expr>
+        span: Span
+    }
+}
+
+/// Return the source `Span` of an `Expr`.
+pub fn Expr.span(expr: Expr) -> Span {
+    match expr {
+        .Null { span } => span,
+        .Bool { span, .. } => span,
+        .Number { span, .. } => span,
+        .String { span, .. } => span,
+        .Template { span, .. } => span,
+        .Var { span, .. } => span,
+        .TupleCons { span, .. } => span,
+        .ObjectCons { span, .. } => span,
+        .Unary { span, .. } => span,
+        .Binary { span, .. } => span,
+        .Conditional { span, .. } => span,
+        .FuncCall { span, .. } => span,
+        .AttrAccess { span, .. } => span,
+        .LegacyIndex { span, .. } => span,
+        .Index { span, .. } => span,
+        .AttrSplat { span, .. } => span,
+        .FullSplat { span, .. } => span,
+        .ForTuple { span, .. } => span,
+        .ForObject { span, .. } => span,
+    }
+}
+
+/// Return the source `Span` of an `ObjectKey`.
+pub fn ObjectKey.span(key: ObjectKey) -> Span {
+    match key {
+        .Ident { span, .. } => span,
+        .Expr { span, .. } => span,
+    }
+}
+
+/// Return the source `Span` of a `TemplatePart`.
+pub fn TemplatePart.span(part: TemplatePart) -> Span {
+    match part {
+        .Literal { span, .. } => span,
+        .Interp { span, .. } => span,
+        .If { span, .. } => span,
+        .For { span, .. } => span,
+    }
+}
+
+/// An attribute assignment (`name = expr`) inside an HCL2 body.
+@derive(Eq)
+pub struct Attribute {
+    pub name: str
+    pub expr: Expr
+    pub leading_comments: Vec<Comment>
+    pub inline_comment: Option<Comment> = .None
+    pub span: Span
+}
+
+/// A structural block (`type "label1" label2 { body }`) inside an HCL2 body.
+@derive(Eq)
+pub struct Block {
+    pub block_type: str
+    pub labels: Vec<BlockLabel>
+    pub body: Body
+    pub leading_comments: Vec<Comment>
+    pub span: Span
+}
+
+/// An ordered item inside an HCL2 `Body`.
+@derive(Eq)
+pub enum BodyItem {
+    Attribute(Attribute)
+    Block(Block)
+}
+
+/// An HCL2 structural body containing ordered attributes, nested blocks, and tracked comments.
+@derive(Eq)
+pub struct Body {
+    pub items: Vec<BodyItem>
+    pub comments: Vec<Comment>
+    pub trailing_comments: Vec<Comment>
+    pub span: Span
+}
+
+/// Construct an empty `Body`.
+pub fn Body.empty() -> Body {
+    Body {
+        items: [],
+        comments: [],
+        trailing_comments: [],
+        span: Span.zero(),
+    }
+}
+
+/// Return all attributes declared directly in `body` in source order.
+pub fn Body.attributes(body: Body) -> Vec<Attribute> {
+    let out: Vec<Attribute> = []
+    for item in body.items {
+        if item is .Attribute(a) {
+            out.push(a.clone())
+        }
+    }
+    out
+}
+
+/// Return all blocks declared directly in `body` in source order.
+pub fn Body.blocks(body: Body) -> Vec<Block> {
+    let out: Vec<Block> = []
+    for item in body.items {
+        if item is .Block(b) {
+            out.push(b.clone())
+        }
+    }
+    out
+}
+
+/// Look up an attribute by `name` directly in `body`.
+pub fn Body.get_attr(body: Body, name: str) -> Option<Attribute> {
+    for item in body.items {
+        if item is .Attribute(a) {
+            if a.name == name {
+                return .Some(a.clone())
+            }
+        }
+    }
+    .None
+}
+
+/// Return `true` when `body` directly defines attribute `name`.
+pub fn Body.has_attr(body: Body, name: str) -> bool {
+    for item in body.items {
+        if item is .Attribute(a) {
+            if a.name == name {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Return all direct blocks in `body` whose `block_type` matches `block_type`.
+pub fn Body.find_blocks(body: Body, block_type: str) -> Vec<Block> {
+    let out: Vec<Block> = []
+    for item in body.items {
+        if item is .Block(b) {
+            if b.block_type == block_type {
+                out.push(b.clone())
+            }
+        }
+    }
+    out
+}
+
+/// Return all label strings of `block` in order.
+pub fn Block.label_values(block: Block) -> Vec<str> {
+    let out: Vec<str> = []
+    for lbl in block.labels {
+        out.push(lbl.value.clone())
+    }
+    out
+}

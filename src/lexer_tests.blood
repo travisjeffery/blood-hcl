@@ -1,0 +1,128 @@
+/// Unit and edge-case tests for the HCL2 mode-stack lexer (`src/lexer.blood`).
+namespace hcl
+
+test "lexer: identifiers, numbers, and operators" {
+    let src = "foo_bar-1 = 42 + 3.14 * 1e6 - 2.5E-2 != null && !true || a <= b >= c == d ? x : y..."
+    let res = tokenize(src) catch { _ => { assert false; LexResult { tokens: [], comments: [] } } }
+    assert res.comments.is_empty()
+    assert res.tokens[0u64].kind == .Ident("foo_bar-1")
+    assert res.tokens[1u64].kind == .Eq
+    assert res.tokens[2u64].kind == .NumberLit("42")
+    assert res.tokens[3u64].kind == .Plus
+    assert res.tokens[4u64].kind == .NumberLit("3.14")
+    assert res.tokens[5u64].kind == .Star
+    assert res.tokens[6u64].kind == .NumberLit("1e6")
+    assert res.tokens[7u64].kind == .Minus
+    assert res.tokens[8u64].kind == .NumberLit("2.5E-2")
+    assert res.tokens[9u64].kind == .BangEq
+    assert res.tokens[10u64].kind == .Ident("null")
+    assert res.tokens[11u64].kind == .AndAnd
+    assert res.tokens[12u64].kind == .Bang
+    assert res.tokens[13u64].kind == .Ident("true")
+    assert res.tokens[14u64].kind == .OrOr
+    assert res.tokens[res.tokens.len() - 2u64].kind == .Ellipsis
+    assert res.tokens[res.tokens.len() - 1u64].kind == .Eof
+}
+
+test "lexer: comments, UTF-8 BOM, CRLF, and line/column spans" {
+    let src = "\u{FEFF}# hash comment\r\n// slash comment\n/* multi\nline */ a = 1\n"
+    let res = tokenize(src) catch { _ => { assert false; LexResult { tokens: [], comments: [] } } }
+    assert res.comments.len() == 3u64
+    assert res.comments[0u64].kind == .Hash
+    assert res.comments[0u64].text == "# hash comment"
+    assert res.comments[0u64].span.start.line == 1u64
+    assert res.comments[1u64].kind == .Slash
+    assert res.comments[1u64].text == "// slash comment"
+    assert res.comments[1u64].span.start.line == 2u64
+    assert res.comments[2u64].kind == .Block
+    assert res.comments[2u64].span.start.line == 3u64
+    assert res.comments[2u64].span.end.line == 4u64
+
+    // Locate `a` on line 4
+    let found_a = false
+    for tok in res.tokens {
+        if tok.kind == .Ident("a") {
+            assert tok.span.start.line == 4u64
+            assert tok.span.start.col == 9u64
+            found_a = true
+        }
+    }
+    assert found_a
+}
+
+test "lexer: quoted string escapes including UTF-16 surrogates and \\U" {
+    let src = r#""a\nb\rc\td\"e\\f\u0041\uD83D\uDE00\U0001F680""#
+    let res = tokenize(src) catch { _ => { assert false; LexResult { tokens: [], comments: [] } } }
+    assert res.tokens.len() == 4u64
+    assert res.tokens[0u64].kind == .OQuote
+    assert res.tokens[1u64].kind == .TemplateLit("a\nb\rc\td\"e\\fA\u{1F600}\u{1F680}")
+    assert res.tokens[2u64].kind == .CQuote
+    assert res.tokens[3u64].kind == .Eof
+}
+
+test "lexer: template escaping for $${ and %%{ and nested braces" {
+    let src = r#""$${a} %%{if} $$${b} ${~ { k = 1 }.k ~}""#
+    let res = tokenize(src) catch { _ => { assert false; LexResult { tokens: [], comments: [] } } }
+    assert res.tokens[0u64].kind == .OQuote
+    assert res.tokens[1u64].kind == .TemplateLit(r"${a} %{if} $${b} ")
+    assert res.tokens[2u64].kind == .TemplateInterp { strip: true }
+    assert res.tokens[3u64].kind == .LBrace
+    assert res.tokens[7u64].kind == .RBrace
+    assert res.tokens[8u64].kind == .Dot
+    assert res.tokens[9u64].kind == .Ident("k")
+    assert res.tokens[10u64].kind == .TemplateSeqEnd { strip: true }
+    assert res.tokens[11u64].kind == .CQuote
+}
+
+test "lexer: normal and indented heredocs with CRLF" {
+    let src = "a = <<EOF\r\nhello\r\nEOF\r\nb = <<-IND\r\n  hi\r\n  IND\r\n"
+    let res = tokenize(src) catch { _ => { assert false; LexResult { tokens: [], comments: [] } } }
+    assert res.tokens[2u64].kind == .OHeredoc { marker: "EOF", indented: false }
+    assert res.tokens[3u64].kind == .TemplateLit("hello\n")
+    assert res.tokens[4u64].kind == .CHeredoc
+    assert res.tokens[8u64].kind == .OHeredoc { marker: "IND", indented: true }
+    assert res.tokens[9u64].kind == .TemplateLit("  hi\n")
+    assert res.tokens[10u64].kind == .CHeredoc
+}
+
+test "lexer: error cases for invalid escapes, numbers, comments, and depth" {
+    let cases: Vec<(str, ParseErrorKind)> = [
+        ("1e+", .InvalidNumber),
+        ("/* unclosed", .UnterminatedComment),
+        ("\"unclosed", .UnterminatedString),
+        ("\"line\nbreak\"", .UnterminatedString),
+        (r#""\q""#, .InvalidEscape),
+        (r#""\uD83D""#, .InvalidEscape),
+        (r#""\uDC00""#, .InvalidEscape),
+        (r#""\uD83D\u0041""#, .InvalidEscape),
+        (r#""\U00110000""#, .InvalidEscape),
+        ("a = <<EOF\nnever closed", .UnterminatedHeredoc),
+        ("a = <<EOF no_nl", .InvalidSyntax),
+        ("a = @", .UnexpectedChar),
+        ("~}", .UnexpectedChar),
+        (r#""${a"#, .InvalidTemplate),
+    ]
+    for i in 0u64..cases.len() {
+        let got: Result<LexResult, ParseError> = try {
+            .Ok(tokenize(cases[i].0)?)
+        } catch {
+            e => .Err(e),
+        }
+        match got {
+            .Err(e) => assert e.kind == cases[i].1,
+            .Ok(_) => assert false,
+        }
+    }
+
+    // Mode nesting depth limit
+    let deep = r#""${"${"${"x"}"}"}""#
+    let deep_res: Result<LexResult, ParseError> = try {
+        .Ok(tokenize_with_depth(deep, 4u64)?)
+    } catch {
+        e => .Err(e),
+    }
+    match deep_res {
+        .Err(e) => assert e.kind == .DepthExceeded,
+        .Ok(_) => assert false,
+    }
+}

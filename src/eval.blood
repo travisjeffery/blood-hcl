@@ -1,0 +1,1030 @@
+/// Bounded HCL2 expression, template, and body evaluator with `EvalContext`, `try`/`can` special
+/// forms, splats, `for` comprehensions, and whitespace-stripping template directives.
+namespace hcl
+
+/// Execution limits enforced by the HCL2 evaluator.
+@derive(Copy, Eq)
+pub struct EvalOptions {
+    /// Maximum evaluation steps before failing with `EvalErrorKind.BudgetExceeded`.
+    pub max_steps: u64 = 100_000u64
+    /// Maximum expression/template recursion depth before failing with `EvalErrorKind.DepthExceeded`.
+    pub max_depth: u64 = 64u64
+}
+
+/// Default evaluation options (`max_steps: 100_000`, `max_depth: 64`).
+pub fn EvalOptions.standard() -> EvalOptions {
+    EvalOptions {}
+}
+
+/// Runtime evaluation environment supplying top-level variables, callable functions, and limits.
+pub struct EvalContext {
+    pub variables: Map<str, Value>
+    pub functions: Map<str, Func>
+    pub options: EvalOptions
+}
+
+/// Construct an `EvalContext` pre-populated with all built-in standard HCL2 functions.
+pub fn EvalContext.new() -> EvalContext {
+    EvalContext {
+        variables: Map.new<str, Value>(),
+        functions: std_functions(),
+        options: EvalOptions.standard(),
+    }
+}
+
+/// Construct an `EvalContext` with no variables and no registered functions.
+pub fn EvalContext.empty() -> EvalContext {
+    EvalContext {
+        variables: Map.new<str, Value>(),
+        functions: Map.new<str, Func>(),
+        options: EvalOptions.standard(),
+    }
+}
+
+/// Insert or replace variable `name` in `ctx` in place.
+pub fn EvalContext.set_var(mut ctx: EvalContext, name: str, move value: Value) {
+    ctx.variables.insert(name.clone(), move value)
+}
+
+/// Fluent builder inserting variable `name` into `ctx`.
+pub fn EvalContext.with_var(move ctx: EvalContext, name: str, move value: Value) -> EvalContext {
+    ctx.variables.insert(name.clone(), move value)
+    ctx
+}
+
+/// Register or override function `name` in `ctx` in place.
+pub fn EvalContext.register_func(mut ctx: EvalContext, name: str, func: fn(Vec<Value>) -> Result<Value, EvalError>) {
+    ctx.functions.insert(name.clone(), Func.new(func))
+}
+
+/// Fluent builder registering function `name` in `ctx`.
+pub fn EvalContext.with_func(move ctx: EvalContext, name: str, func: fn(Vec<Value>) -> Result<Value, EvalError>) -> EvalContext {
+    ctx.functions.insert(name.clone(), Func.new(func))
+    ctx
+}
+
+/// Fluent builder overriding `EvalOptions` on `ctx`.
+pub fn EvalContext.with_options(move ctx: EvalContext, options: EvalOptions) -> EvalContext {
+    ctx.options = options
+    ctx
+}
+
+/// Fluent builder overriding the evaluation step budget on `ctx`.
+pub fn EvalContext.with_max_steps(move ctx: EvalContext, max_steps: u64) -> EvalContext {
+    ctx.options = EvalOptions { max_steps, max_depth: ctx.options.max_depth }
+    ctx
+}
+
+/// Fluent builder overriding the evaluation recursion depth limit on `ctx`.
+pub fn EvalContext.with_max_depth(move ctx: EvalContext, max_depth: u64) -> EvalContext {
+    ctx.options = EvalOptions { max_steps: ctx.options.max_steps, max_depth }
+    ctx
+}
+
+/// An evaluated HCL2 block with its block type, labels, and evaluated nested body.
+@derive(Eq)
+pub struct EvaluatedBlock {
+    pub block_type: str
+    pub labels: Vec<str>
+    pub body: EvaluatedBody
+}
+
+/// An evaluated HCL2 body containing evaluated attributes and nested blocks.
+@derive(Eq)
+pub struct EvaluatedBody {
+    pub attributes: Map<str, Value>
+    pub blocks: Vec<EvaluatedBlock>
+}
+
+/// Clone attribute `name` from an `EvaluatedBody`, if present.
+pub fn EvaluatedBody.get_attr(body: EvaluatedBody, name: str) -> Option<Value> {
+    body.attributes.get_cloned_str(name)
+}
+
+/// Borrow attribute `name` from an `EvaluatedBody`, if present.
+pub fn EvaluatedBody.get_attr_view(body: EvaluatedBody, name: str) -> Option<view Value> {
+    body.attributes.get_view_str(name)
+}
+
+/// Return all direct evaluated blocks in `body` matching `block_type`.
+pub fn EvaluatedBody.find_blocks(body: EvaluatedBody, block_type: str) -> Vec<EvaluatedBlock> {
+    let out: Vec<EvaluatedBlock> = []
+    for i in 0u64..body.blocks.len() {
+        if body.blocks[i].block_type == block_type {
+            out.push(body.blocks[i].clone())
+        }
+    }
+    out
+}
+
+/// Merge a block value at `labels[idx..]` inside `target`, promoting repeated blocks to a tuple.
+priv fn insert_block_value(mut target: Map<str, Value>, key: str, labels: Vec<str>, label_idx: u64, move val: Value) {
+    if label_idx < labels.len() {
+        let removed = target.remove(key)
+        let child_map: Map<str, Value> = match removed {
+            .Some(.Object(m)) => m.clone(),
+            _ => Map.new<str, Value>(),
+        }
+        let next_key = labels[label_idx].clone()
+        insert_block_value(mut child_map, next_key, labels, label_idx + 1u64, move val)
+        target.insert(key.clone(), .Object(move child_map))
+        return
+    }
+    let removed = target.remove(key)
+    match removed {
+        .None => target.insert(key.clone(), move val),
+        .Some(.Tuple(existing)) => {
+            let next_list = existing.clone()
+            next_list.push(move val)
+            target.insert(key.clone(), .Tuple(move next_list))
+        },
+        .Some(prev) => {
+            target.insert(key.clone(), .Tuple([prev.clone(), move val]))
+        },
+    }
+}
+
+/// Convert an `EvaluatedBody` into an HCL2 JSON-style `Value.Object`.
+pub fn EvaluatedBody.to_value(body: EvaluatedBody) -> Value {
+    let out: Map<str, Value> = body.attributes.clone()
+    for i in 0u64..body.blocks.len() {
+        let blk = body.blocks[i].clone()
+        let blk_val = blk.body.to_value()
+        insert_block_value(mut out, blk.block_type, blk.labels, 0u64, move blk_val)
+    }
+    .Object(move out)
+}
+
+/// Local variable binding pushed by `for` expressions and `%{for}` template directives.
+priv struct ScopeBinding {
+    priv name: str
+    priv value: Value
+}
+
+/// Stateful evaluator tracking local scopes, step budget, and recursion depth.
+priv struct Evaluator {
+    priv ctx: EvalContext
+    priv scopes: Vec<ScopeBinding>
+    priv steps: u64
+    priv depth: u64
+}
+
+/// Charge one evaluation step, failing with `BudgetExceeded` when `max_steps` is reached.
+priv fn charge_step(mut ev: Evaluator, span: Span) fails { EvalError } {
+    if ev.steps >= ev.ctx.options.max_steps {
+        fail EvalError.at(.BudgetExceeded, "evaluation step budget (${ev.ctx.options.max_steps}) exceeded", span)
+    }
+    ev.steps += 1u64
+}
+
+/// Enter a recursive evaluation frame, enforcing `max_depth`.
+priv fn enter_eval_depth(mut ev: Evaluator, span: Span) fails { EvalError } {
+    if ev.depth >= ev.ctx.options.max_depth {
+        fail EvalError.at(.DepthExceeded, "maximum evaluation depth (${ev.ctx.options.max_depth}) exceeded", span)
+    }
+    ev.depth += 1u64
+}
+
+/// Leave a recursive evaluation frame.
+priv fn leave_eval_depth(mut ev: Evaluator) {
+    if ev.depth > 0u64 {
+        ev.depth -= 1u64
+    }
+}
+
+/// Look up variable `name`, checking innermost `for` scopes before `ctx.variables`.
+priv fn lookup_var(ev: Evaluator, name: str) -> Option<Value> {
+    let i = ev.scopes.len()
+    while i > 0u64 {
+        i -= 1u64
+        if ev.scopes[i].name == name {
+            return .Some(ev.scopes[i].value.clone())
+        }
+    }
+    ev.ctx.variables.get_cloned_str(name)
+}
+
+/// Return `true` if `part` strips trailing whitespace from the literal immediately preceding it.
+priv fn part_strips_before(part: TemplatePart) -> bool {
+    match part {
+        .Literal { .. } => false,
+        .Interp { strip_open, .. } => strip_open,
+        .If { strip_if_open, .. } => strip_if_open,
+        .For { strip_for_open, .. } => strip_for_open,
+    }
+}
+
+/// Return `true` if `part` strips leading whitespace from the literal immediately following it.
+priv fn part_strips_after(part: TemplatePart) -> bool {
+    match part {
+        .Literal { .. } => false,
+        .Interp { strip_close, .. } => strip_close,
+        .If { strip_endif_close, .. } => strip_endif_close,
+        .For { strip_endfor_close, .. } => strip_endfor_close,
+    }
+}
+
+/// Return `true` if `cp` is whitespace stripped by HCL2 template `~` markers.
+priv fn is_template_strip_ws(cp: u32) -> bool {
+    cp == 0x20u32 || cp == 0x09u32 || cp == 0x0Au32 || cp == 0x0Du32 || cp == 0x0Bu32 || cp == 0x0Cu32 || cp == 0x00A0u32 || cp == 0xFEFFu32 || cp == 0x3000u32 || (cp >= 0x2000u32 && cp <= 0x200Au32)
+}
+
+/// Trim leading and/or trailing template whitespace from `s`.
+priv fn strip_template_ws(s: str, strip_leading: bool, strip_trailing: bool) -> str {
+    if !strip_leading && !strip_trailing {
+        return s.clone()
+    }
+    let start: u64 = 0u64
+    if strip_leading {
+        while start < s.len() {
+            let dec = std.text.decode_char(s, start)
+            if is_template_strip_ws(dec.c) {
+                start += dec.len
+            } else {
+                break
+            }
+        }
+    }
+    let end: u64 = s.len()
+    if strip_trailing && end > start {
+        // Walk forward from `start` to find the byte offset after the last non-whitespace scalar.
+        let pos = start
+        let last_non_ws_end = start
+        while pos < s.len() {
+            let dec = std.text.decode_char(s, pos)
+            pos += dec.len
+            if !is_template_strip_ws(dec.c) {
+                last_non_ws_end = pos
+            }
+        }
+        end = last_non_ws_end
+    }
+    let slice: view str = s[start..end]
+    slice.to_owned()
+}
+
+/// Extract the elements to iterate over for a `for` expression or `%{for}` template directive.
+/// Objects yield `(Value.String(key), val)` in deterministic lexicographical key order;
+/// tuples yield `(Value.uint(idx), elem)` in index order.
+priv fn collect_iter_items(coll: Value, span: Span) -> Vec<(Value, Value)> fails { EvalError } {
+    match coll {
+        .Tuple(xs) => {
+            let out: Vec<(Value, Value)> = []
+            for i in 0u64..xs.len() {
+                out.push((Value.uint(i), xs[i].clone()))
+            }
+            out
+        },
+        .Object(m) => {
+            let ks = sorted_object_keys(m)
+            let out: Vec<(Value, Value)> = []
+            for k in ks {
+                if m.get_cloned_str(k) is .Some(v) {
+                    out.push((.String(k.clone()), move v))
+                }
+            }
+            out
+        },
+        other => fail EvalError.at(.TypeMismatch, "cannot iterate over ${other.type_name()} in 'for' expression", span),
+    }
+}
+
+/// Apply a bracket index operation `base[key]`.
+priv fn eval_index_values(base: Value, key: Value, span: Span) -> Value fails { EvalError } {
+    match base {
+        .Tuple(xs) => {
+            if !(key is .Number(_)) {
+                fail EvalError.at(.InvalidIndex, "tuple index must be a number, got ${key.type_name()}", span)
+            }
+            let .Some(idx_i) = key.as_i64() else {
+                fail EvalError.at(.InvalidIndex, "tuple index must be a whole integer", span)
+            }
+            if idx_i < 0i64 {
+                fail EvalError.at(.InvalidIndex, "tuple index ${idx_i} cannot be negative", span)
+            }
+            let idx = idx_i.to_u64()
+            if idx >= xs.len() {
+                fail EvalError.at(.IndexOutOfBounds, "tuple index ${idx} out of bounds for length ${xs.len()}", span)
+            }
+            xs[idx].clone()
+        },
+        .Object(m) => {
+            let .Some(k) = key.as_str() else {
+                fail EvalError.at(.InvalidIndex, "object key index must be a string, got ${key.type_name()}", span)
+            }
+            if m.get_cloned_str(k) is .Some(v) {
+                v
+            } else {
+                fail EvalError.at(.NoSuchKey, "object does not contain key '${k}'", span)
+            }
+        },
+        other => fail EvalError.at(.TypeMismatch, "cannot index value of type ${other.type_name()}", span),
+    }
+}
+
+/// Apply attribute access `base.name`.
+priv fn eval_attr_value(base: Value, name: str, span: Span) -> Value fails { EvalError } {
+    match base {
+        .Object(m) => {
+            if m.get_cloned_str(name) is .Some(v) {
+                v
+            } else {
+                fail EvalError.at(.NoSuchField, "object has no field '${name}'", span)
+            }
+        },
+        other => fail EvalError.at(.TypeMismatch, "cannot access attribute '${name}' on ${other.type_name()}", span),
+    }
+}
+
+/// Apply legacy numeric index `base.index`.
+priv fn eval_legacy_index_value(base: Value, index: u64, span: Span) -> Value fails { EvalError } {
+    match base {
+        .Tuple(xs) => {
+            if index >= xs.len() {
+                fail EvalError.at(.IndexOutOfBounds, "tuple index ${index} out of bounds for length ${xs.len()}", span)
+            }
+            xs[index].clone()
+        },
+        other => fail EvalError.at(.TypeMismatch, "cannot apply legacy index '.${index}' to ${other.type_name()}", span),
+    }
+}
+
+/// Evaluate a splat expression (`.*` or `[*]`) against `base` and `steps`.
+priv fn eval_splat(mut ev: Evaluator, base_expr: Expr, steps: Vec<SplatStep>, span: Span) -> Value fails { EvalError } {
+    let base = eval_expr_inner(mut ev, base_expr)?
+    let elems: Vec<Value> = match base {
+        .Null => return .Tuple([]),
+        .Tuple(xs) => move xs,
+        other => [move other],
+    }
+    let out: Vec<Value> = []
+    for i in 0u64..elems.len() {
+        charge_step(mut ev, span)?
+        let cur = elems[i].clone()
+        for j in 0u64..steps.len() {
+            charge_step(mut ev, span)?
+            match steps[j] {
+                .Attr { name, span: step_span } => {
+                    cur = eval_attr_value(cur, name, step_span)?
+                },
+                .LegacyIndex { index, span: step_span } => {
+                    cur = eval_legacy_index_value(cur, index, step_span)?
+                },
+                .Index { key, span: step_span } => {
+                    let kv = eval_expr_inner(mut ev, key)?
+                    cur = eval_index_values(cur, kv, step_span)?
+                },
+            }
+        }
+        out.push(move cur)
+    }
+    .Tuple(move out)
+}
+
+/// Evaluate a binary expression with short-circuiting for `&&` and `||`.
+priv fn eval_binary(mut ev: Evaluator, op: BinaryOp, left_expr: Expr, right_expr: Expr, span: Span) -> Value fails { EvalError } {
+    match op {
+        .And => {
+            let lv = eval_expr_inner(mut ev, left_expr)?
+            let .Some(lb) = lv.as_bool() else {
+                fail EvalError.at(.TypeMismatch, "operator '&&' expects bool left operand, got ${lv.type_name()}", span)
+            }
+            if !lb {
+                return .Bool(false)
+            }
+            let rv = eval_expr_inner(mut ev, right_expr)?
+            let .Some(rb) = rv.as_bool() else {
+                fail EvalError.at(.TypeMismatch, "operator '&&' expects bool right operand, got ${rv.type_name()}", span)
+            }
+            .Bool(rb)
+        },
+        .Or => {
+            let lv = eval_expr_inner(mut ev, left_expr)?
+            let .Some(lb) = lv.as_bool() else {
+                fail EvalError.at(.TypeMismatch, "operator '||' expects bool left operand, got ${lv.type_name()}", span)
+            }
+            if lb {
+                return .Bool(true)
+            }
+            let rv = eval_expr_inner(mut ev, right_expr)?
+            let .Some(rb) = rv.as_bool() else {
+                fail EvalError.at(.TypeMismatch, "operator '||' expects bool right operand, got ${rv.type_name()}", span)
+            }
+            .Bool(rb)
+        },
+        .Eq => {
+            let lv = eval_expr_inner(mut ev, left_expr)?
+            let rv = eval_expr_inner(mut ev, right_expr)?
+            .Bool(lv == rv)
+        },
+        .Ne => {
+            let lv = eval_expr_inner(mut ev, left_expr)?
+            let rv = eval_expr_inner(mut ev, right_expr)?
+            .Bool(lv != rv)
+        },
+        .Lt | .Le | .Gt | .Ge | .Add | .Sub | .Mul | .Div | .Mod => {
+            let lv = eval_expr_inner(mut ev, left_expr)?
+            let rv = eval_expr_inner(mut ev, right_expr)?
+            let .Some(a) = lv.as_f64() else {
+                fail EvalError.at(.TypeMismatch, "numeric operator expects number left operand, got ${lv.type_name()}", span)
+            }
+            let .Some(b) = rv.as_f64() else {
+                fail EvalError.at(.TypeMismatch, "numeric operator expects number right operand, got ${rv.type_name()}", span)
+            }
+            match op {
+                .Lt => .Bool(a < b),
+                .Le => .Bool(a <= b),
+                .Gt => .Bool(a > b),
+                .Ge => .Bool(a >= b),
+                .Add => {
+                    let res = a + b
+                    if !std.f64.is_finite(res) {
+                        fail EvalError.at(.Overflow, "numeric addition overflowed finite range", span)
+                    }
+                    .Number(if res == 0.0 { 0.0 } else { res })
+                },
+                .Sub => {
+                    let res = a - b
+                    if !std.f64.is_finite(res) {
+                        fail EvalError.at(.Overflow, "numeric subtraction overflowed finite range", span)
+                    }
+                    .Number(if res == 0.0 { 0.0 } else { res })
+                },
+                .Mul => {
+                    let res = a * b
+                    if !std.f64.is_finite(res) {
+                        fail EvalError.at(.Overflow, "numeric multiplication overflowed finite range", span)
+                    }
+                    .Number(if res == 0.0 { 0.0 } else { res })
+                },
+                .Div => {
+                    if b == 0.0 {
+                        fail EvalError.at(.DivisionByZero, "division by zero", span)
+                    }
+                    let res = a / b
+                    if !std.f64.is_finite(res) {
+                        fail EvalError.at(.Overflow, "numeric division overflowed finite range", span)
+                    }
+                    .Number(if res == 0.0 { 0.0 } else { res })
+                },
+                .Mod => {
+                    if b == 0.0 {
+                        fail EvalError.at(.ModuloByZero, "modulo by zero", span)
+                    }
+                    let q = std.f64.trunc(a / b)
+                    let res = a - q * b
+                    if !std.f64.is_finite(res) {
+                        fail EvalError.at(.Overflow, "numeric modulo overflowed finite range", span)
+                    }
+                    .Number(if res == 0.0 { 0.0 } else { res })
+                },
+                _ => .Null,
+            }
+        },
+    }
+}
+
+/// Evaluate a sequence of `TemplatePart` nodes and append rendered text to `out`.
+priv fn eval_template_parts_inner(
+    mut ev: Evaluator,
+    parts: Vec<TemplatePart>,
+    strip_first_leading: bool,
+    strip_last_trailing: bool,
+    mut out: str,
+) fails { EvalError } {
+    for i in 0u64..parts.len() {
+        match parts[i] {
+            .Literal { value, span } => {
+                charge_step(mut ev, span)?
+                let strip_lead = (i == 0u64 && strip_first_leading) || (i > 0u64 && part_strips_after(parts[i - 1u64]))
+                let strip_trail = (i + 1u64 == parts.len() && strip_last_trailing) || (i + 1u64 < parts.len() && part_strips_before(parts[i + 1u64]))
+                out.push(strip_template_ws(value, strip_lead, strip_trail))
+            },
+            .Interp { expr, span, .. } => {
+                charge_step(mut ev, span)?
+                let v = eval_expr_inner(mut ev, expr)?
+                let text: str = try {
+                    v.coerce_string()?
+                } catch {
+                    e => fail e.with_span(span),
+                }
+                out.push(text)
+            },
+            .If {
+                cond,
+                then_parts,
+                else_parts,
+                has_else,
+                strip_if_close,
+                strip_else_open,
+                strip_else_close,
+                strip_endif_open,
+                span,
+                ..
+            } => {
+                charge_step(mut ev, span)?
+                enter_eval_depth(mut ev, span)?
+                let cv = eval_expr_inner(mut ev, cond)?
+                let .Some(b) = cv.as_bool() else {
+                    leave_eval_depth(mut ev)
+                    fail EvalError.at(.TypeMismatch, "template 'if' condition must evaluate to bool, got ${cv.type_name()}", span)
+                }
+                if b {
+                    let trail = if has_else { strip_else_open } else { strip_endif_open }
+                    eval_template_parts_inner(mut ev, then_parts, strip_if_close, trail, mut out)?
+                } else if has_else {
+                    eval_template_parts_inner(mut ev, else_parts, strip_else_close, strip_endif_open, mut out)?
+                }
+                leave_eval_depth(mut ev)
+            },
+            .For {
+                key_var,
+                val_var,
+                coll,
+                body_parts,
+                strip_for_close,
+                strip_endfor_open,
+                span,
+                ..
+            } => {
+                charge_step(mut ev, span)?
+                enter_eval_depth(mut ev, span)?
+                let coll_v = eval_expr_inner(mut ev, coll)?
+                let pairs = collect_iter_items(coll_v, span)?
+                for j in 0u64..pairs.len() {
+                    charge_step(mut ev, span)?
+                    let saved = ev.scopes.len()
+                    if key_var is .Some(kv) {
+                        ev.scopes.push(ScopeBinding { name: kv.clone(), value: pairs[j].0.clone() })
+                    }
+                    ev.scopes.push(ScopeBinding { name: val_var.clone(), value: pairs[j].1.clone() })
+                    let iter_res: Result<(), EvalError> = try {
+                        eval_template_parts_inner(mut ev, body_parts, strip_for_close, strip_endfor_open, mut out)?
+                        .Ok(())
+                    } catch {
+                        e => .Err(e),
+                    }
+                    ev.scopes.truncate(saved)
+                    match iter_res {
+                        .Ok(()) => (),
+                        .Err(e) => {
+                            leave_eval_depth(mut ev)
+                            fail e
+                        },
+                    }
+                }
+                leave_eval_depth(mut ev)
+            },
+        }
+    }
+}
+
+/// Evaluate a function call expression, including HCL2's lazy `try(...)` and `can(...)` forms.
+priv fn eval_func_call(mut ev: Evaluator, name: str, args: Vec<Expr>, expand_final: bool, span: Span) -> Value fails { EvalError } {
+    if name == "try" {
+        if expand_final {
+            fail EvalError.at(.InvalidArgument, "'...' expansion is not supported in 'try'", span)
+        }
+        if args.is_empty() {
+            fail EvalError.at(.WrongArity, "function 'try' requires at least 1 argument", span)
+        }
+        let last_err: Option<EvalError> = .None
+        for i in 0u64..args.len() {
+            let attempt: Result<Value, EvalError> = try {
+                .Ok(eval_expr_inner(mut ev, args[i])?)
+            } catch {
+                e => .Err(e),
+            }
+            match attempt {
+                .Ok(v) => return v,
+                .Err(e) => {
+                    // Never swallow budget or depth limits.
+                    if e.kind == .BudgetExceeded || e.kind == .DepthExceeded {
+                        fail e
+                    }
+                    last_err = .Some(e)
+                },
+            }
+        }
+        if last_err is .Some(err) {
+            fail err.with_span(span)
+        }
+        fail EvalError.at(.InvalidArgument, "no expression in 'try' succeeded", span)
+    }
+
+    if name == "can" {
+        if expand_final {
+            fail EvalError.at(.InvalidArgument, "'...' expansion is not supported in 'can'", span)
+        }
+        if args.len() != 1u64 {
+            fail EvalError.at(.WrongArity, "function 'can' requires exactly 1 argument, got ${args.len()}", span)
+        }
+        let attempt: Result<Value, EvalError> = try {
+            .Ok(eval_expr_inner(mut ev, args[0u64])?)
+        } catch {
+            e => .Err(e),
+        }
+        match attempt {
+            .Ok(_) => return .Bool(true),
+            .Err(e) => {
+                if e.kind == .BudgetExceeded || e.kind == .DepthExceeded {
+                    fail e
+                }
+                return .Bool(false)
+            },
+        }
+    }
+
+    let .Some(func) = ev.ctx.functions.get_cloned_str(name) else {
+        fail EvalError.at(.UnknownFunction, "unknown function '${name}'", span)
+    }
+    let evaled_args: Vec<Value> = []
+    for i in 0u64..args.len() {
+        let v = eval_expr_inner(mut ev, args[i])?
+        if expand_final && i + 1u64 == args.len() {
+            let .Tuple(xs) = v else {
+                fail EvalError.at(.TypeMismatch, "'...' expansion requires a tuple argument, got ${v.type_name()}", args[i].span())
+            }
+            for x in xs {
+                evaled_args.push(x.clone())
+            }
+        } else {
+            evaled_args.push(move v)
+        }
+    }
+    match func.invoke(evaled_args) {
+        .Ok(v) => v,
+        .Err(e) => fail e.with_span(span),
+    }
+}
+
+/// Recursive core evaluator for an HCL2 `Expr`.
+priv fn eval_expr_inner(mut ev: Evaluator, expr: Expr) -> Value fails { EvalError } {
+    let sp = expr.span()
+    charge_step(mut ev, sp)?
+    enter_eval_depth(mut ev, sp)?
+
+    let result: Result<Value, EvalError> = try {
+        let v: Value = match expr {
+            .Null { .. } => .Null,
+            .Bool { value, .. } => .Bool(value),
+            .Number { value, .. } => .Number(value),
+            .String { value, .. } => .String(value.clone()),
+            .Template { parts, style, .. } => {
+                // HCL2 template unwrapping: `"${expr}"` preserves the raw evaluated type.
+                if style is .Quoted && parts.len() == 1u64 {
+                    if parts[0u64] is .Interp { expr: inner, .. } {
+                        eval_expr_inner(mut ev, inner)?
+                    } else {
+                        let out: str = ""
+                        eval_template_parts_inner(mut ev, parts, false, false, mut out)?
+                        .String(move out)
+                    }
+                } else {
+                    let out: str = ""
+                    eval_template_parts_inner(mut ev, parts, false, false, mut out)?
+                    .String(move out)
+                }
+            },
+            .Var { name, span } => {
+                let .Some(v) = lookup_var(ev, name) else {
+                    fail EvalError.at(.UnknownVariable, "unknown variable '${name}'", span)
+                }
+                v
+            },
+            .TupleCons { elems, .. } => {
+                let out: Vec<Value> = []
+                for i in 0u64..elems.len() {
+                    out.push(eval_expr_inner(mut ev, elems[i])?)
+                }
+                .Tuple(move out)
+            },
+            .ObjectCons { items, .. } => {
+                let out: Map<str, Value> = Map.new<str, Value>()
+                for i in 0u64..items.len() {
+                    let k_str: str = match items[i].key {
+                        .Ident { name, .. } => name.clone(),
+                        .Expr { expr: kexpr, span: kspan, .. } => {
+                            let kv = eval_expr_inner(mut ev, kexpr)?
+                            try {
+                                kv.coerce_string()?
+                            } catch {
+                                e => fail e.with_span(kspan),
+                            }
+                        },
+                    }
+                    let val = eval_expr_inner(mut ev, items[i].value)?
+                    out.insert(move k_str, move val)
+                }
+                .Object(move out)
+            },
+            .Unary { op, operand, span } => {
+                let ov = eval_expr_inner(mut ev, operand)?
+                match op {
+                    .Neg => {
+                        let .Some(n) = ov.as_f64() else {
+                            fail EvalError.at(.TypeMismatch, "unary '-' expects number, got ${ov.type_name()}", span)
+                        }
+                        let neg = -n
+                        .Number(if neg == 0.0 { 0.0 } else { neg })
+                    },
+                    .Not => {
+                        let .Some(b) = ov.as_bool() else {
+                            fail EvalError.at(.TypeMismatch, "unary '!' expects bool, got ${ov.type_name()}", span)
+                        }
+                        .Bool(!b)
+                    },
+                }
+            },
+            .Binary { op, left, right, span } => {
+                eval_binary(mut ev, op, left, right, span)?
+            },
+            .Conditional { cond, then_expr, else_expr, span } => {
+                let cv = eval_expr_inner(mut ev, cond)?
+                let .Some(b) = cv.as_bool() else {
+                    fail EvalError.at(.TypeMismatch, "conditional predicate expects bool, got ${cv.type_name()}", span)
+                }
+                if b {
+                    eval_expr_inner(mut ev, then_expr)?
+                } else {
+                    eval_expr_inner(mut ev, else_expr)?
+                }
+            },
+            .FuncCall { name, args, expand_final, span } => {
+                eval_func_call(mut ev, name, args, expand_final, span)?
+            },
+            .AttrAccess { base, name, span } => {
+                let bv = eval_expr_inner(mut ev, base)?
+                eval_attr_value(bv, name, span)?
+            },
+            .LegacyIndex { base, index, span } => {
+                let bv = eval_expr_inner(mut ev, base)?
+                eval_legacy_index_value(bv, index, span)?
+            },
+            .Index { base, key, span } => {
+                let bv = eval_expr_inner(mut ev, base)?
+                let kv = eval_expr_inner(mut ev, key)?
+                eval_index_values(bv, kv, span)?
+            },
+            .AttrSplat { base, steps, span } => {
+                eval_splat(mut ev, base, steps, span)?
+            },
+            .FullSplat { base, steps, span } => {
+                eval_splat(mut ev, base, steps, span)?
+            },
+            .ForTuple { key_var, val_var, coll, val_expr, cond, span } => {
+                let coll_v = eval_expr_inner(mut ev, coll)?
+                let pairs = collect_iter_items(coll_v, span)?
+                let out: Vec<Value> = []
+                for j in 0u64..pairs.len() {
+                    charge_step(mut ev, span)?
+                    let saved = ev.scopes.len()
+                    if key_var is .Some(kv) {
+                        ev.scopes.push(ScopeBinding { name: kv.clone(), value: pairs[j].0.clone() })
+                    }
+                    ev.scopes.push(ScopeBinding { name: val_var.clone(), value: pairs[j].1.clone() })
+                    let iter_res: Result<(), EvalError> = try {
+                        let include = if cond is .Some(c_expr) {
+                            let cv = eval_expr_inner(mut ev, c_expr)?
+                            let .Some(b) = cv.as_bool() else {
+                                fail EvalError.at(.TypeMismatch, "'for' filter condition must be bool, got ${cv.type_name()}", c_expr.span())
+                            }
+                            b
+                        } else {
+                            true
+                        }
+                        if include {
+                            out.push(eval_expr_inner(mut ev, val_expr)?)
+                        }
+                        .Ok(())
+                    } catch {
+                        e => .Err(e),
+                    }
+                    ev.scopes.truncate(saved)
+                    match iter_res {
+                        .Ok(()) => (),
+                        .Err(e) => fail e,
+                    }
+                }
+                .Tuple(move out)
+            },
+            .ForObject { key_var, val_var, coll, key_expr, val_expr, group, cond, span } => {
+                let coll_v = eval_expr_inner(mut ev, coll)?
+                let pairs = collect_iter_items(coll_v, span)?
+                let plain_out: Map<str, Value> = Map.new<str, Value>()
+                let grouped_out: Map<str, Vec<Value>> = Map.new<str, Vec<Value>>()
+                for j in 0u64..pairs.len() {
+                    charge_step(mut ev, span)?
+                    let saved = ev.scopes.len()
+                    if key_var is .Some(kv) {
+                        ev.scopes.push(ScopeBinding { name: kv.clone(), value: pairs[j].0.clone() })
+                    }
+                    ev.scopes.push(ScopeBinding { name: val_var.clone(), value: pairs[j].1.clone() })
+                    let iter_res: Result<(), EvalError> = try {
+                        let include = if cond is .Some(c_expr) {
+                            let cv = eval_expr_inner(mut ev, c_expr)?
+                            let .Some(b) = cv.as_bool() else {
+                                fail EvalError.at(.TypeMismatch, "'for' filter condition must be bool, got ${cv.type_name()}", c_expr.span())
+                            }
+                            b
+                        } else {
+                            true
+                        }
+                        if include {
+                            let kv = eval_expr_inner(mut ev, key_expr)?
+                            let k_str: str = try {
+                                kv.coerce_string()?
+                            } catch {
+                                e => fail e.with_span(key_expr.span()),
+                            }
+                            let vv = eval_expr_inner(mut ev, val_expr)?
+                            if group {
+                                let removed = grouped_out.remove(k_str)
+                                let bucket: Vec<Value> = match removed {
+                                    .Some(existing) => existing.clone(),
+                                    .None => [],
+                                }
+                                bucket.push(move vv)
+                                grouped_out.insert(move k_str, move bucket)
+                            } else {
+                                if plain_out.contains_str(k_str) {
+                                    fail EvalError.at(.DuplicateKey, "duplicate key '${k_str}' in 'for' object expression (add '...' to group values)", span)
+                                }
+                                plain_out.insert(move k_str, move vv)
+                            }
+                        }
+                        .Ok(())
+                    } catch {
+                        e => .Err(e),
+                    }
+                    ev.scopes.truncate(saved)
+                    match iter_res {
+                        .Ok(()) => (),
+                        .Err(e) => fail e,
+                    }
+                }
+                if group {
+                    let ks = grouped_out.keys_view()
+                    let vs = grouped_out.values_view()
+                    for idx in 0u64..ks.len() {
+                        plain_out.insert(ks[idx].clone(), .Tuple(vs[idx].clone()))
+                    }
+                }
+                .Object(move plain_out)
+            },
+        }
+        .Ok(move v)
+    } catch {
+        e => .Err(e),
+    }
+
+    leave_eval_depth(mut ev)
+    match result {
+        .Ok(v) => v,
+        .Err(e) => fail e,
+    }
+}
+
+/// Evaluate an HCL2 `Body` recursively under `ev`.
+priv fn eval_body_inner(mut ev: Evaluator, body: Body) -> EvaluatedBody fails { EvalError } {
+    enter_eval_depth(mut ev, body.span)?
+    let attrs: Map<str, Value> = Map.new<str, Value>()
+    let blocks: Vec<EvaluatedBlock> = []
+    let res: Result<(), EvalError> = try {
+        for i in 0u64..body.items.len() {
+            match body.items[i] {
+                .Attribute(attr) => {
+                    charge_step(mut ev, attr.span)?
+                    let v = eval_expr_inner(mut ev, attr.expr)?
+                    attrs.insert(attr.name.clone(), move v)
+                },
+                .Block(blk) => {
+                    charge_step(mut ev, blk.span)?
+                    let evaled_inner = eval_body_inner(mut ev, blk.body)?
+                    blocks.push(EvaluatedBlock {
+                        block_type: blk.block_type.clone(),
+                        labels: blk.label_values(),
+                        body: move evaled_inner,
+                    })
+                },
+            }
+        }
+        .Ok(())
+    } catch {
+        e => .Err(e),
+    }
+    leave_eval_depth(mut ev)
+    match res {
+        .Ok(()) => EvaluatedBody { attributes: move attrs, blocks: move blocks },
+        .Err(e) => fail e,
+    }
+}
+
+/// Create an internal `Evaluator` from `ctx`.
+priv fn make_evaluator(ctx: EvalContext) -> Evaluator {
+    Evaluator {
+        ctx: EvalContext {
+            variables: ctx.variables.clone(),
+            functions: ctx.functions.clone(),
+            options: ctx.options,
+        },
+        scopes: [],
+        steps: 0u64,
+        depth: 0u64,
+    }
+}
+
+/// Map an `EvalError` into unified `Error`, lifting `BudgetExceeded` to `Error.BudgetExceeded`.
+priv fn lift_eval_error(move e: EvalError) -> Error {
+    if e.kind == .BudgetExceeded {
+        .BudgetExceeded
+    } else {
+        .Eval(move e)
+    }
+}
+
+/// Evaluate a parsed HCL2 `Expr` in `ctx`.
+pub fn eval_expr(expr: Expr, ctx: EvalContext) -> Value fails { EvalError } {
+    let ev = make_evaluator(ctx)
+    eval_expr_inner(mut ev, expr)?
+}
+
+/// Render parsed `TemplatePart` segments into a `str` in `ctx`.
+pub fn eval_template_parts(parts: Vec<TemplatePart>, ctx: EvalContext) -> str fails { EvalError } {
+    let ev = make_evaluator(ctx)
+    let out: str = ""
+    eval_template_parts_inner(mut ev, parts, false, false, mut out)?
+    out
+}
+
+/// Evaluate a parsed HCL2 `Body` into a structured `EvaluatedBody` in `ctx`.
+pub fn eval_body(body: Body, ctx: EvalContext) -> EvaluatedBody fails { EvalError } {
+    let ev = make_evaluator(ctx)
+    eval_body_inner(mut ev, body)?
+}
+
+/// Evaluate a parsed HCL2 `Body` directly into an HCL2 JSON-style `Value.Object`.
+pub fn eval_body_to_value(body: Body, ctx: EvalContext) -> Value fails { EvalError } {
+    eval_body(body, ctx)?.to_value()
+}
+
+/// Parse and evaluate an HCL2 native document string in `ctx`.
+pub fn eval_str(src: str, ctx: EvalContext) -> EvaluatedBody fails { Error } {
+    let body: Body = try {
+        parse(src)?
+    } catch {
+        pe => fail .Parse(pe),
+    }
+    try {
+        eval_body(body, ctx)?
+    } catch {
+        ee => fail lift_eval_error(move ee),
+    }
+}
+
+/// Parse and evaluate a standalone HCL2 expression string in `ctx`.
+pub fn eval_expr_str(src: str, ctx: EvalContext) -> Value fails { Error } {
+    let expr: Expr = try {
+        parse_expr(src)?
+    } catch {
+        pe => fail .Parse(pe),
+    }
+    try {
+        eval_expr(expr, ctx)?
+    } catch {
+        ee => fail lift_eval_error(move ee),
+    }
+}
+
+/// Parse and evaluate a raw HCL2 template string (with unwrapping on `"${expr}"`) in `ctx`.
+pub fn eval_template_str(src: str, ctx: EvalContext) -> Value fails { Error } {
+    let expr: Expr = try {
+        parse_template(src)?
+    } catch {
+        pe => fail .Parse(pe),
+    }
+    try {
+        eval_expr(expr, ctx)?
+    } catch {
+        ee => fail lift_eval_error(move ee),
+    }
+}
+
+/// Parse and evaluate an HCL2 JSON document using `JsonSchema.standard()`.
+pub fn eval_json_str(src: str, ctx: EvalContext) -> EvaluatedBody fails { Error } {
+    eval_json_str_with_schema(src, JsonSchema.standard(), ctx)?
+}
+
+/// Parse and evaluate an HCL2 JSON document using an explicit `JsonSchema`.
+pub fn eval_json_str_with_schema(src: str, schema: JsonSchema, ctx: EvalContext) -> EvaluatedBody fails { Error } {
+    let body: Body = try {
+        parse_json_with_schema(src, schema, ParseOptions.standard())?
+    } catch {
+        pe => fail .Parse(pe),
+    }
+    try {
+        eval_body(body, ctx)?
+    } catch {
+        ee => fail lift_eval_error(move ee),
+    }
+}

@@ -1,0 +1,30 @@
+/// Smoke tests verifying that all `hcl_examples` demonstrations succeed.
+namespace hcl_examples
+
+test "example: native HCL parse, format, and eval" {
+    let out: str = try {
+        demo_native_hcl()?
+    } catch {
+        e => {
+            assert false
+            ""
+        },
+    }
+    assert out == "replicas=6 type=\"c7g.xlarge\" hosts=\"web-1.internal,web-2.internal\""
+}
+
+test "example: HCL2 JSON syntax with template unwrapping" {
+    let out: str = try {
+        demo_json_syntax()?
+    } catch {
+        e => {
+            assert false
+            ""
+        },
+    }
+    assert out == "bucket=\"acme-audit-logs\" force_destroy=true"
+}
+
+test "example: bounded evaluation rejects runaway comprehension" {
+    assert demo_bounded_eval()
+}

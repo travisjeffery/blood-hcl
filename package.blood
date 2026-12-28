@@ -1,0 +1,13 @@
+/// `hcl`: pure-Blood, zero-unsafe, capability-free implementation of HashiCorp Configuration
+/// Language v2 (HCL2) — lexer, recursive-descent parser, template engine, JSON syntax, canonical
+/// formatter, expression evaluator, and standard function library.
+Package {
+    name: "hcl"
+    version: "0.1.0"
+    src: "src"
+    caps: []
+    test_caps: []
+    test_deps: [
+        Dep { name: "verify", source: .Blood }
+    ]
+}
